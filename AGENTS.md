@@ -16,8 +16,8 @@ around it.
 ## Layout
 
 ```
-src/        the gateway: one module per concern (api, auth, clock, db, gateway, keys, limits,
-            live, metrics, presence, registry, reservations, settings, shutdown, state, stats,
+src/        the gateway: one module per concern (api, auth, clock, db, dialect, gateway, keys,
+            limits, live, metrics, presence, registry, reservations, settings, shutdown, state, stats,
             tokens, usage, users), plus lib.rs, the route table, and main.rs, which starts everything
 web/        the dashboard (plain html, css, js — no build step, no bundler)
 tests/      integration tests against an in-memory SQLite database, and one that runs the binary
@@ -159,6 +159,8 @@ request itself carries, so a pull request that changes the list is held to its o
 
 - `data/` and `target/` are gitignored and are runtime state; do not commit them.
 - Streaming is a pass-through on purpose, apart from the `stream_options` field the
-  gateway adds so upstreams that can report usage will. Nothing else in a request body
-  is changed.
+  gateway adds so upstreams that can report usage will. A request body is otherwise
+  changed only by the capability-driven translation in `src/dialect.rs`, which a strict
+  target needs, and by the tool-call hygiene every target gets; otherwise a plain target
+  is still sent the body as the client wrote it.
 - An estimate must not be presented as a number the upstream reported.
