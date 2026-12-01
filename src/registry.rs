@@ -35,11 +35,14 @@ pub struct Connection {
 }
 
 // What kind of upstream a connection is. Every kind speaks the OpenAI API; a kind other than the plain one also
-// needs something more on each request, which `authorized` adds.
+// needs something more on each request, either headers `authorized` adds or a request shape `dialect` builds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
     OpenAi,
     OpencodeGo,
+    // A strict OpenAI-shaped target: plain authorization, but a request body its schema accepts rather than the
+    // client's. `dialect::MISTRAL` says exactly what it does and does not take.
+    Mistral,
 }
 
 impl Kind {
@@ -47,6 +50,9 @@ impl Kind {
         match text {
             "openai" => Some(Kind::OpenAi),
             "opencode-go" => Some(Kind::OpencodeGo),
+            // The aliases are what a deployment may call the same strict target; the kind stored and listed is
+            // the provider's name.
+            "mistral" | "mistral-vibe" | "vibe" | "strict" => Some(Kind::Mistral),
             _ => None,
         }
     }
@@ -55,6 +61,7 @@ impl Kind {
         match self {
             Kind::OpenAi => "openai",
             Kind::OpencodeGo => "opencode-go",
+            Kind::Mistral => "mistral",
         }
     }
 }
@@ -89,7 +96,7 @@ pub fn authorized(
         format!("Bearer {}", connection.api_key.clone().unwrap_or_default()),
     );
     match connection.kind {
-        Kind::OpenAi => request,
+        Kind::OpenAi | Kind::Mistral => request,
         Kind::OpencodeGo => request
             .header(header::USER_AGENT, OPENCODE_USER_AGENT)
             .header(
@@ -397,7 +404,7 @@ pub struct CreateConnection {
     pub priority: Option<i64>,
     // What the connection can take at once. Left out means it never said, and the default limit applies.
     pub max_concurrent: Option<i64>,
-    // `openai` or `opencode-go`; left out, the plain OpenAI API.
+    // `openai`, `opencode-go` or `mistral`; left out, the plain OpenAI API.
     pub kind: Option<String>,
 }
 
@@ -493,7 +500,7 @@ pub async fn create(
                 return error(
                     StatusCode::BAD_REQUEST,
                     "invalid_request",
-                    "kind must be openai or opencode-go",
+                    "kind must be openai, opencode-go or mistral",
                 );
             }
         },

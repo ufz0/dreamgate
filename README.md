@@ -188,8 +188,9 @@ was taken by an older version.
    because a capability of zero would admit nothing, which is not what leaving it out means.
 
    A connection has a type, `kind`, set when it is made: `openai`, the default, for any OpenAI-compatible
-   endpoint, or `opencode-go` for OpenCode Go, whose address is `https://opencode.ai/inference/go` and whose
-   upstream key is a Go API key. OpenCode Go asks every client to name itself with a user agent of its own
+   endpoint; `opencode-go` for OpenCode Go, whose address is `https://opencode.ai/inference/go` and whose
+   upstream key is a Go API key; or `mistral` for a strict Mistral-shaped target, also accepted as
+   `mistral-vibe`, `vibe` or `strict`. OpenCode Go asks every client to name itself with a user agent of its own
    and to send a session that stays the same for each conversation, which it routes and caches prompts by,
    and it refuses a request without one. Every request the gateway sends such a connection — a request,
    single or streamed, a health check, and the list `/v1/models` asks the first connection for when no list
@@ -201,8 +202,12 @@ was taken by an older version.
    keeps its routing and its cache. The headers follow the connection a request is sent to, so a request
    that fails over from one type to the other is sent what the connection it reaches asks for. A connection
    of the plain type is sent neither header, even when the client sent a session, and nothing else from a
-   client's headers is passed on. A type the gateway does not know is refused when a connection is made; one
-   a newer version wrote is sent the plain API, which every type speaks, and listed as it was stored.
+   client's headers is passed on. A `mistral` connection is sent a normalised request, because its target
+   takes only the `system|user|assistant|tool` roles and the fields its schema defines, as the section on
+   request bodies below describes. Its address is not filled in, because a Mistral deployment can sit
+   anywhere. A type the gateway does not know is refused when a
+   connection is made; one a newer version wrote is sent the plain API, which every type speaks, and
+   listed as it was stored.
 2. Create a key. A DreamGate key is what clients use — the upstream key stays server-side.
    Optionally bind a key to one connection, pin a model, give it an expiry, or set a requests-per-minute
    limit, a token cap over its life, and token limits for a day and for a month. `PATCH /api/keys/{id}`
@@ -286,15 +291,47 @@ connection that serves them. Any path under `/v1` the gateway does not serve, `/
 404 `not_found` in the error shape an OpenAI client reads, and a served path asked with a method it does not
 take 405, rather than with the empty answer of the dashboard's file server.
 
-Streaming works as a straight pass-through, so a client that expects SSE gets SSE. When an
-upstream reports usage, DreamGate records those numbers; when it does not (several Ollama
-and llama.cpp builds), the gateway estimates them and marks the row as estimated. When
-streaming, the gateway adds `stream_options: {"include_usage": true}` so upstreams that can
-report usage will.
+Streaming works as a pass-through, so a client that expects SSE gets SSE. When an upstream reports
+usage, DreamGate records those numbers; when it does not (several Ollama and llama.cpp builds), the
+gateway estimates them and marks the row as estimated. When streaming, a target whose capability says it
+understands the field is sent `stream_options: {"include_usage": true}` if the client did not set it, so
+the upstream reports usage in its final chunk; that chunk is forwarded as it arrives, so a client doing
+token accounting sees the numbers the upstream reported. A target that does not understand the field is
+not sent it, and its stream is recorded from the estimate, with the row saying so rather than dropping
+the usage silently. An embedding is never a stream, so nothing about streaming is added to its body.
 
-Nothing else in the request body is changed, so a reasoning level a client sends — `reasoning_effort`
-or whatever the upstream calls it — reaches the runtime exactly as the client wrote it. DreamGate does
-not pick a level itself; it only routes and counts.
+The request body is shaped for the target it is being sent to, because OpenAI-compatible endpoints do not
+all accept the same dialect. A connection's `kind` picks the capability that says what its target takes:
+the plain `openai` kind takes the full OpenAI shape, so its requests are forwarded as the client wrote
+them — `developer` roles and reasoning fields included — apart from the tool-call hygiene below, which
+every target gets; a strict kind normalises before sending.
+For `mistral` that means:
+
+- `developer` is rewritten to `system` at every message index, not only the first, because a harness
+  re-injects its instruction message mid-thread and fails at that index the same way.
+- every `system` message, rewritten ones included, is hoisted to the front and merged into a single
+  leading message, its text joined by a blank line, because a strict Jinja template refuses a system
+  message that appears after a user turn; an instruction with no content at all is dropped rather than
+  sent empty.
+- fields the target does not know are removed rather than forwarded: `reasoning_effort`, `thinking`,
+  `thinking_budget`, `cache_control`, `store`, `metadata`, `parallel_tool_calls` and `stream_options`.
+  The list is part of the capability, so the next incompatible field is a line in `src/dialect.rs`, and
+  a target that does accept them keeps them.
+
+A tool call is kept hygienic for every target, plain or strict: an assistant message carrying tool
+calls is sent `content: ""` instead of `null`, every call is followed by its `tool` message in call
+order, and a call with no result is given an empty one. `tool_choice: "required"` is degraded to
+`"auto"` where `required` is not accepted.
+
+The caller's request is never changed: the payload sent to a connection is built from a copy of the
+client's own request, so a rewrite for one target cannot leak into the next connection a failover tries.
+Every rewrite is logged at debug level as one compact diff that names the target, the roles and fields
+changed and the message indices, so the next dialect bug is diagnosable from the log.
+
+If a target still refuses a request with a 400 or 422 saying the role is not one it knows, the gateway
+retries once — never more — with the most conservative dialect it has, and if that is refused too the
+answer is the target's status with the normalised diff in the message, so the mismatch is readable
+without a packet capture. A validation error that is not about a role is passed on as it is.
 
 When nothing names a model — none pinned to the key, no default model on the connection, and none in the
 request — the request goes out without one, exactly as the client sent it, and the upstream answers with its
@@ -641,8 +678,9 @@ URL hash (`#/overview`, `#/activity`, `#/keys`, `#/connections`, `#/connect`, `#
   every signed-in account still sees the connection itself — its name, health, priority, default model and the
   ids its last list named — because the gate readout and the model list need it, and its type, which names the
   kind of service and nothing about where it is; a key holder reads the ids of the connections that are turned
-  on from `/v1/models` as well. The table names a connection's type when it is OpenCode Go, and picking that
-  type in the form fills in its address when the field is empty.
+  on from `/v1/models` as well. The table names a connection's type when it is OpenCode Go or Mistral; picking
+  OpenCode Go in the form fills in its address when the field is empty, and a Mistral connection's address is
+  left for the admin to type, because a Mistral deployment can sit anywhere.
 - **Connect a client** — the base URL, a key picker, a copyable curl request.
 - **Sandbox** — chat with any model a connection serves, through the same gateway the clients
   use, so the request is recorded like any other. Pick a key and a model from the gateway's
@@ -849,7 +887,15 @@ when the client sent none or a blank one, on a request, a health check and the m
 connection sent neither, a request that fails over sent the headers of the connection it reaches, either
 way and streamed, a type the gateway does not know refused, one a newer version wrote listed as stored
 and sent the plain API, a connection written before types reading as a plain one, that a client's
-reasoning level reaches the upstream unchanged, that a request naming no model
+reasoning level reaches a plain upstream unchanged, a strict target sent `system` wherever the client
+wrote `developer`, one leading merged system message from system messages split by a user turn,
+extension fields stripped for a strict target and kept for a plain one, an assistant tool call sent
+empty content with its results in order, the dialect unit tests covering the same hygiene on a plain
+connection and the merge of system messages with a non-text part kept and an empty instruction dropped,
+a role-enum refusal retried exactly once and a
+second one answered with the diff, a validation error that is not about a role not retried, a stream to
+a strict target sent no `stream_options` and recorded as estimated, a failover from a strict connection
+carrying none of its rewrite to the next connection, that a request naming no model
 reaches the upstream without one and is recorded as `unknown`, upstream failover,
 a connection marked down being tried after the ones that are not rather than skipped, including when every
 connection is marked down, and a connection that is full passing the request on to one marked down,

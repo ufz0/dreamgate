@@ -11,6 +11,7 @@ use sqlx::Row;
 use sqlx::sqlite::SqliteRow;
 
 use crate::api::{error, logged};
+use crate::dialect;
 use crate::limits::Admission;
 use crate::presence::{self, Active};
 use crate::registry::{self, Connection};
@@ -556,21 +557,6 @@ impl Endpoint {
     }
 }
 
-fn build_payload(body: &Value, model: Option<&str>, wants_stream: bool) -> Value {
-    let mut payload = body.clone();
-    // When nothing names a model the body keeps what the client sent, so the upstream answers with its own
-    // default rather than with a name nobody chose.
-    if let Some(model) = model {
-        payload["model"] = Value::String(model.to_string());
-    }
-    // Upstreams that support stream_options report real usage at the end of the
-    // stream; without it the gateway has to estimate completion tokens.
-    if wants_stream && payload.get("stream_options").is_none() {
-        payload["stream_options"] = json!({ "include_usage": true });
-    }
-    payload
-}
-
 // The text a response part carries. Reasoning models put their thinking in reasoning_content
 // (or reasoning) beside the answer, and it is part of what the model produced, so both count as
 // generated text when the upstream reports no usage.
@@ -1063,6 +1049,55 @@ struct Admitted {
     session: Option<HeaderValue>,
 }
 
+// One request sent to one connection, and the answer or the reason there was none. The shutdown window is
+// raced here rather than at each call site, so a retry is cut short by stopping exactly as the first attempt is.
+enum Exchange {
+    Answer(reqwest::Response),
+    Unreachable(BoxError),
+    Cut,
+}
+
+async fn exchange(st: &State, request: reqwest::RequestBuilder, wants_stream: bool) -> Exchange {
+    let sending = async {
+        if wants_stream {
+            tokio::time::timeout(st.limits.stream_stall(), request.send())
+                .await
+                .map_err(|_| BoxError::from("nothing arrived within the stall window"))
+                .and_then(|result| result.map_err(|err| BoxError::from(err.without_url())))
+        } else {
+            request
+                .send()
+                .await
+                .map_err(|err| BoxError::from(err.without_url()))
+        }
+    };
+    tokio::select! {
+        biased;
+        sent = sending => match sent {
+            Ok(answer) => Exchange::Answer(answer),
+            Err(err) => Exchange::Unreachable(err),
+        },
+        _ = st.shutdown.reached(Phase::Closing) => Exchange::Cut,
+    }
+}
+
+enum Read {
+    Bytes(Bytes),
+    Broken(BoxError),
+    Cut,
+}
+
+async fn read_answer(st: &State, upstream: reqwest::Response) -> Read {
+    tokio::select! {
+        biased;
+        read = upstream.bytes() => match read {
+            Ok(bytes) => Read::Bytes(bytes),
+            Err(err) => Read::Broken(BoxError::from(err.without_url())),
+        },
+        _ = st.shutdown.reached(Phase::Closing) => Read::Cut,
+    }
+}
+
 async fn admitted_request(
     st: State,
     body: Value,
@@ -1160,7 +1195,7 @@ async fn admitted_request(
 
     // The connections come in the order they are tried: the key's own first, then priority, with the ones
     // marked down after the rest (`registry::candidates`). Each is tried once.
-    for conn in &candidates {
+    'connections: for conn in &candidates {
         let Ok(slot) = st
             .limits
             .for_connection(conn.id, conn.max_concurrent)
@@ -1169,113 +1204,125 @@ async fn admitted_request(
             full.push(conn.name.clone());
             continue;
         };
-        let model = resolve_model(endpoint, key.model.as_deref(), conn, requested);
+        let resolved_model = resolve_model(endpoint, key.model.as_deref(), conn, requested);
         let url = registry::endpoint(&conn.base_url, endpoint.path());
-        let payload = build_payload(&body, model.as_deref(), wants_stream);
+        // The body is shaped for this target alone, from the client's own request rather than from what a
+        // previous target in the failover chain was sent.
+        let caps = dialect::capabilities(conn.kind);
+        let mut payload = dialect::translate(&body, resolved_model.as_deref(), wants_stream, caps);
+        dialect::log(caps.provider, &payload.rewrites);
         // The row and the stream in flight name the model the gateway sent, and say unknown when it sent none.
         // The upstream's answer says which model it used, but that is not read here.
-        let model = model.unwrap_or_else(|| String::from("unknown"));
+        let model = resolved_model.as_deref().unwrap_or("unknown").to_string();
         attempted = true;
         failures.passed_on();
         // From here the upstream is asked, so the request keeps its place in the minute even if its client
         // leaves before a row is written.
         reservation.sent();
-        let mut request =
-            registry::authorized(st.http.post(&url), conn, session.as_ref()).json(&payload);
-        // Only a single answer is given a deadline for the whole of it, because for that there is an end. A
-        // stream is bounded by how long it goes quiet instead, and the same window is what bounds the wait for
-        // its head: a connection that takes the request and never answers is a dead connection, not a slow
-        // generation. Cutting a stream that is still producing an answer is what the client feels as the socket
-        // dying, and that is what this path used to do.
-        if !wants_stream {
-            request = request.timeout(st.limits.request_timeout());
-        }
-        // The error is what the client is told, so the URL is taken out of it first: it names an internal
-        // host and port, and a credential when a connection carries one in its address. The connection is
-        // named instead.
-        let sending = async {
-            if wants_stream {
-                tokio::time::timeout(st.limits.stream_stall(), request.send())
-                    .await
-                    .map_err(|_| BoxError::from("nothing arrived within the stall window"))
-                    .and_then(|result| result.map_err(|err| BoxError::from(err.without_url())))
-            } else {
-                request
-                    .send()
-                    .await
-                    .map_err(|err| BoxError::from(err.without_url()))
+        // One attempt, or two when the first was refused over a role the target does not know. The retry sends
+        // the same request in the most conservative dialect, and there is never a second retry.
+        let mut retried = false;
+        let (status, bytes, refused) = loop {
+            let mut request = registry::authorized(st.http.post(&url), conn, session.as_ref())
+                .json(&payload.payload);
+            // Only a single answer is given a deadline for the whole of it, because for that there is an end. A
+            // stream is bounded by how long it goes quiet instead, and the same window is what bounds the wait
+            // for its head: a connection that takes the request and never answers is a dead connection, not a
+            // slow generation. Cutting a stream that is still producing an answer is what the client feels as
+            // the socket dying on the client's side, and that is what this path used to do.
+            if !wants_stream {
+                request = request.timeout(st.limits.request_timeout());
             }
-        };
-        // A request still waiting on its answer when the grace window for stopping has passed is ended, so
-        // the process can stop with its row written rather than lost.
-        let sent = tokio::select! {
-            biased;
-            sent = sending => sent,
-            _ = st.shutdown.reached(Phase::Closing) => {
-                cut = Some((conn.id, model.clone()));
-                break;
-            }
-        };
-        let upstream = match sent {
-            Ok(upstream) => upstream,
-            Err(err) => {
-                upstream_failed(&st, conn, &*err, &mut failures, "unreachable");
-                last_error = format!("{}: {err}", conn.name);
-                continue;
-            }
-        };
-
-        let status = upstream.status();
-        if wants_stream && status.is_success() {
-            let mut out = Response::new(Body::empty());
-            *out.status_mut() = status;
-            out.headers_mut().insert(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("text/event-stream"),
-            );
-            out.headers_mut()
-                .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-            // nginx holds a response back until its buffer fills unless it is told not to, which would turn a
-            // stream into one late answer; this header tells it so for this response alone.
-            out.headers_mut()
-                .insert("x-accel-buffering", HeaderValue::from_static("no"));
-            // The slots are handed to the stream task, so they are held until the stream ends rather than
-            // until this handler returns.
-            let ctx = StreamContext {
-                st: st.clone(),
-                key: key.clone(),
-                conn: conn.clone(),
-                model,
-                present,
-                admission: Admission {
-                    global,
-                    connection: slot,
-                },
-                reservation,
-                failures,
+            let upstream = match exchange(&st, request, wants_stream).await {
+                Exchange::Answer(upstream) => upstream,
+                Exchange::Unreachable(err) => {
+                    upstream_failed(&st, conn, &*err, &mut failures, "unreachable");
+                    last_error = format!("{}: {err}", conn.name);
+                    continue 'connections;
+                }
+                Exchange::Cut => {
+                    cut = Some((conn.id, model.clone()));
+                    break 'connections;
+                }
             };
-            *out.body_mut() = Body::from_stream(stream_body(ctx, upstream, started, prompt_tokens));
-            return out;
-        }
+            let status = upstream.status();
+            if wants_stream && status.is_success() {
+                let mut out = Response::new(Body::empty());
+                *out.status_mut() = status;
+                out.headers_mut().insert(
+                    header::CONTENT_TYPE,
+                    HeaderValue::from_static("text/event-stream"),
+                );
+                out.headers_mut()
+                    .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+                // nginx holds a response back until its buffer fills unless it is told not to, which would turn
+                // a stream into one late answer; this header tells it so for this response alone.
+                out.headers_mut()
+                    .insert("x-accel-buffering", HeaderValue::from_static("no"));
+                // The slots are handed to the stream task, so they are held until the stream ends rather than
+                // until this handler returns.
+                let ctx = StreamContext {
+                    st: st.clone(),
+                    key: key.clone(),
+                    conn: conn.clone(),
+                    model,
+                    present,
+                    admission: Admission {
+                        global,
+                        connection: slot,
+                    },
+                    reservation,
+                    failures,
+                };
+                *out.body_mut() =
+                    Body::from_stream(stream_body(ctx, upstream, started, prompt_tokens));
+                return out;
+            }
+            let bytes = match read_answer(&st, upstream).await {
+                Read::Bytes(bytes) => bytes,
+                Read::Broken(err) => {
+                    upstream_failed(&st, conn, &*err, &mut failures, "broken");
+                    last_error = format!("{}: {err}", conn.name);
+                    continue 'connections;
+                }
+                Read::Cut => {
+                    cut = Some((conn.id, model.clone()));
+                    break 'connections;
+                }
+            };
+            if dialect::is_role_enum_rejection(status.as_u16(), &bytes) {
+                if !retried {
+                    retried = true;
+                    // The retry is sent even when the aggressive dialect produces the same bytes, because the
+                    // target is the authority: a table that says a connection is strict can still be wrong about
+                    // what it accepts, and one repeated request is cheaper than a request the client never learns
+                    // could have worked.
+                    payload = dialect::translate(
+                        &body,
+                        resolved_model.as_deref(),
+                        wants_stream,
+                        dialect::AGGRESSIVE,
+                    );
+                    dialect::log_retry(conn.kind.label(), &payload.rewrites);
+                    continue;
+                }
+                // The retry was refused for the same reason, so asking a third time would only repeat a request
+                // the target has already answered twice. The diff says what the retry changed, which is what
+                // makes the mismatch fixable from the error rather than from a packet capture.
+                let message = format!(
+                    "{} refused the request again after one normalisation; the retry changed: {}",
+                    conn.name,
+                    dialect::diff(&payload.rewrites)
+                );
+                break (status, bytes, Some(message));
+            }
+            break (status, bytes, None);
+        };
 
-        let read = tokio::select! {
-            biased;
-            read = upstream.bytes() => read,
-            _ = st.shutdown.reached(Phase::Closing) => {
-                cut = Some((conn.id, model.clone()));
-                break;
-            }
+        let parsed = match refused {
+            Some(_) => None,
+            None => endpoint.parse_answer(&bytes),
         };
-        let bytes = match read {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                let err = err.without_url();
-                upstream_failed(&st, conn, &err, &mut failures, "broken");
-                last_error = format!("{}: {err}", conn.name);
-                continue;
-            }
-        };
-        let parsed = endpoint.parse_answer(&bytes);
         let mut report = Report::default();
         if let Some(value) = parsed.as_ref() {
             read_report(value, &mut report);
@@ -1320,6 +1367,11 @@ async fn admitted_request(
         )
         .await;
 
+        // A refused retry is answered with the diff rather than with the upstream's body a second time: the
+        // client's request was changed by the gateway, so the answer has to say how.
+        if let Some(message) = refused {
+            return error(status, "upstream_rejected", message);
+        }
         let mut out = Response::new(Body::empty());
         *out.status_mut() = status;
         out.headers_mut().insert(

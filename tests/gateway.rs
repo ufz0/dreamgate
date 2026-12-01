@@ -8158,3 +8158,568 @@ async fn a_type_this_version_does_not_know_is_listed_as_stored_and_sent_the_plai
     let (_, agent, session, _) = sent.lock().unwrap().last().cloned().unwrap();
     assert_eq!((agent, session), (None, None));
 }
+
+// A strict upstream, shaped like the FastAPI endpoint in front of a Mistral deployment: every role has to be one
+// of `system|user|assistant|tool`, a system message has to be first, and the OpenAI extension fields and a
+// `content: null` beside tool calls are refused. It records every body it was sent, so a test can read what the
+// translation layer actually forwarded. `reject_attempts` makes the first requests fail whatever their body, which
+// is what lets a test count the gateway's recovery retries; `rejection` is the body such a refusal is answered
+// with. A rejected role is answered the way the union validator answers one.
+struct StrictUpstream {
+    seen: std::sync::Mutex<Vec<Value>>,
+    attempts: std::sync::atomic::AtomicUsize,
+    reject_attempts: usize,
+    rejection: &'static str,
+}
+
+async fn strict_upstream(
+    reject_attempts: usize,
+    rejection: &'static str,
+) -> (String, Arc<StrictUpstream>) {
+    let upstream = Arc::new(StrictUpstream {
+        seen: std::sync::Mutex::new(Vec::new()),
+        attempts: std::sync::atomic::AtomicUsize::new(0),
+        reject_attempts,
+        rejection,
+    });
+    let app = Router::new().route("/v1/chat/completions", post(strict_chat));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let state = upstream.clone();
+    tokio::spawn(async move { axum::serve(listener, app.with_state(state)).await.unwrap() });
+    (format!("http://{addr}"), upstream)
+}
+
+const ROLE_ENUM_REJECTION: &str = r#"{"detail":[{"type":"union_tag_invalid","loc":["body","messages",0,"role"],"msg":"Input tag 'developer' found using 'role' does not match any of the expected tags: 'system', 'user', 'assistant', 'tool'","input":"developer"}]}"#;
+
+fn role_enum_rejection() -> Response {
+    (
+        StatusCode::UNPROCESSABLE_ENTITY,
+        [(header::CONTENT_TYPE, "application/json")],
+        ROLE_ENUM_REJECTION,
+    )
+        .into_response()
+}
+
+async fn strict_chat(
+    axum::extract::State(upstream): axum::extract::State<Arc<StrictUpstream>>,
+    Json(body): Json<Value>,
+) -> Response {
+    upstream.seen.lock().unwrap().push(body.clone());
+    let attempt = upstream
+        .attempts
+        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    if attempt < upstream.reject_attempts {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            [(header::CONTENT_TYPE, "application/json")],
+            upstream.rejection,
+        )
+            .into_response();
+    }
+    let messages = body["messages"].as_array().cloned().unwrap_or_default();
+    let roles: Vec<&str> = messages
+        .iter()
+        .filter_map(|message| message["role"].as_str())
+        .collect();
+    if roles
+        .iter()
+        .any(|role| !["system", "user", "assistant", "tool"].contains(role))
+        || roles.iter().skip(1).any(|role| *role == "system")
+    {
+        return role_enum_rejection();
+    }
+    for field in [
+        "reasoning_effort",
+        "thinking",
+        "thinking_budget",
+        "cache_control",
+        "store",
+        "metadata",
+        "parallel_tool_calls",
+        "stream_options",
+    ] {
+        if body.get(field).is_some() {
+            return (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(json!({ "detail": [{ "type": "extra_forbidden", "msg": format!("{field} is not accepted") }] })),
+            )
+                .into_response();
+        }
+    }
+    if messages.iter().any(|message| {
+        message
+            .get("tool_calls")
+            .and_then(Value::as_array)
+            .is_some()
+            && message.get("content") == Some(&Value::Null)
+    }) {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(
+                json!({ "detail": [{ "type": "string_type", "msg": "content must be a string" }] }),
+            ),
+        )
+            .into_response();
+    }
+    if body.get("tool_choice").and_then(Value::as_str) == Some("required") {
+        return (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Json(json!({ "detail": [{ "type": "literal_error", "msg": "tool_choice must be auto, none or a function" }] })),
+        )
+            .into_response();
+    }
+    if body.get("stream").and_then(Value::as_bool).unwrap_or(false) {
+        return (
+            [(header::CONTENT_TYPE, "text/event-stream")],
+            "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\ndata: [DONE]\n\n",
+        )
+            .into_response();
+    }
+    Json(json!({
+        "id": "chatcmpl-1",
+        "object": "chat.completion",
+        "choices": [{ "index": 0, "message": { "role": "assistant", "content": "ok" }, "finish_reason": "stop" }],
+        "usage": { "prompt_tokens": 3, "completion_tokens": 2, "total_tokens": 5 }
+    }))
+    .into_response()
+}
+
+// A strict connection is what says a target does not take the client's dialect; the capability table is keyed by
+// it rather than by guessing from an address.
+async fn strict_setup(
+    router: &Router,
+    reject_attempts: usize,
+    rejection: &'static str,
+) -> (String, Arc<StrictUpstream>) {
+    let (base_url, upstream) = strict_upstream(reject_attempts, rejection).await;
+    let admin = register(router, "ada").await;
+    let (status, _) = post_json(
+        router,
+        "/api/connections",
+        &admin,
+        json!({ "name": "mistral", "base_url": base_url, "kind": "mistral" }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, created) = post_json(router, "/api/keys", &admin, json!({ "name": "k" })).await;
+    let key = created["key"].as_str().unwrap().to_string();
+    (key, upstream)
+}
+
+fn sent_messages(upstream: &Arc<StrictUpstream>, attempt: usize) -> Vec<Value> {
+    upstream.seen.lock().unwrap()[attempt]["messages"]
+        .as_array()
+        .cloned()
+        .unwrap()
+}
+
+// The client is DeepSeek Harness, whose first message carries the developer role. A strict upstream has no such
+// tag and refuses the whole request, so it is sent the system role instead.
+#[tokio::test]
+async fn a_developer_role_at_the_first_message_is_rewritten_for_a_strict_target() {
+    let st = test_state().await;
+    let router = build_router(st.clone());
+    let (key, upstream) = strict_setup(&router, 0, ROLE_ENUM_REJECTION).await;
+
+    let response = gateway_call(
+        &router,
+        &key,
+        json!({
+            "model": "mistral-small",
+            "messages": [
+                { "role": "developer", "content": "be brief" },
+                { "role": "user", "content": "hi" }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let messages = sent_messages(&upstream, 0);
+    assert_eq!(messages[0]["role"], "system");
+    assert_eq!(messages[0]["content"], "be brief");
+    assert_eq!(messages[1]["role"], "user");
+}
+
+// Harnesses re-inject their instruction message mid-thread, so the alias has to hold at every index, not only at
+// zero, and the system message it becomes has to be moved to the beginning for the strict template.
+#[tokio::test]
+async fn a_developer_role_mid_conversation_is_hoisted_to_the_beginning() {
+    let st = test_state().await;
+    let router = build_router(st.clone());
+    let (key, upstream) = strict_setup(&router, 0, ROLE_ENUM_REJECTION).await;
+
+    let response = gateway_call(
+        &router,
+        &key,
+        json!({
+            "messages": [
+                { "role": "user", "content": "hi" },
+                { "role": "assistant", "content": "hello" },
+                { "role": "developer", "content": "answer in French" },
+                { "role": "user", "content": "again" }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let messages = sent_messages(&upstream, 0);
+    let roles: Vec<&str> = messages
+        .iter()
+        .map(|message| message["role"].as_str().unwrap())
+        .collect();
+    assert_eq!(roles, ["system", "user", "assistant", "user"]);
+    assert_eq!(
+        messages[0]["content"], "answer in French",
+        "the mid-thread instruction is the leading system message"
+    );
+}
+
+// Two system messages separated by a user turn are merged into one leading message, because a strict template
+// refuses to find a system message after a user one at all.
+#[tokio::test]
+async fn system_messages_split_by_a_user_turn_become_one_leading_message() {
+    let st = test_state().await;
+    let router = build_router(st.clone());
+    let (key, upstream) = strict_setup(&router, 0, ROLE_ENUM_REJECTION).await;
+
+    let response = gateway_call(
+        &router,
+        &key,
+        json!({
+            "messages": [
+                { "role": "system", "content": "first instruction" },
+                { "role": "user", "content": "hi" },
+                { "role": "system", "content": "second instruction" }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let messages = sent_messages(&upstream, 0);
+    assert_eq!(messages.len(), 2, "the two system messages were merged");
+    assert_eq!(messages[0]["role"], "system");
+    assert_eq!(
+        messages[0]["content"],
+        "first instruction\n\nsecond instruction"
+    );
+    assert_eq!(messages[1]["role"], "user");
+}
+
+// A parser that requires a string refuses `content: null` beside tool calls, so it is sent an empty string and the
+// result that answers each call follows it.
+#[tokio::test]
+async fn an_assistant_tool_call_is_sent_empty_content_in_call_order() {
+    let st = test_state().await;
+    let router = build_router(st.clone());
+    let (key, upstream) = strict_setup(&router, 0, ROLE_ENUM_REJECTION).await;
+
+    let response = gateway_call(
+        &router,
+        &key,
+        json!({
+            "messages": [
+                { "role": "user", "content": "list the files" },
+                {
+                    "role": "assistant",
+                    "content": null,
+                    "tool_calls": [
+                        { "id": "call_1", "type": "function", "function": { "name": "ls", "arguments": "{}" } }
+                    ]
+                },
+                { "role": "tool", "tool_call_id": "call_1", "content": "a.txt" }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let messages = sent_messages(&upstream, 0);
+    assert_eq!(messages[1]["content"], "");
+    assert_eq!(messages[2]["role"], "tool");
+    assert_eq!(messages[2]["tool_call_id"], "call_1");
+}
+
+// The extension fields a strict target does not know are removed rather than forwarded blindly, and the target
+// answering 200 is what proves they did not reach it.
+#[tokio::test]
+async fn fields_a_strict_target_does_not_know_are_stripped() {
+    let st = test_state().await;
+    let router = build_router(st.clone());
+    let (key, upstream) = strict_setup(&router, 0, ROLE_ENUM_REJECTION).await;
+
+    let response = gateway_call(
+        &router,
+        &key,
+        json!({
+            "model": "mistral-small",
+            "messages": [{ "role": "user", "content": "hi" }],
+            "reasoning_effort": "high",
+            "thinking": { "type": "enabled" },
+            "thinking_budget": 100,
+            "store": false,
+            "metadata": { "trace": "1" },
+            "parallel_tool_calls": true
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let sent = upstream.seen.lock().unwrap()[0].clone();
+    for field in [
+        "reasoning_effort",
+        "thinking",
+        "thinking_budget",
+        "store",
+        "metadata",
+        "parallel_tool_calls",
+    ] {
+        assert!(sent.get(field).is_none(), "{field} reached the target");
+    }
+    assert_eq!(sent["messages"][0]["content"], "hi");
+}
+
+// The translation for one target must not leak into the next: a request that fails over from a strict connection
+// to a plain one is sent the plain one the client's own body, developer role and fields as the client wrote them.
+#[tokio::test]
+async fn a_failover_from_a_strict_target_does_not_carry_its_rewrite_to_the_next() {
+    let seen: Arc<std::sync::Mutex<Vec<Value>>> = Arc::default();
+    let recorder = seen.clone();
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let seen = recorder.clone();
+            async move {
+                seen.lock().unwrap().push(body.clone());
+                Json(body)
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let st = test_state().await;
+    let router = build_router(st.clone());
+    let admin = register(&router, "ada").await;
+    // The strict connection is tried first and cannot be reached, so the request fails over to the plain one.
+    for (name, url, kind, priority) in [
+        ("strict", String::from("http://127.0.0.1:1"), "mistral", 0),
+        ("plain", base_url, "openai", 1),
+    ] {
+        let (status, _) = post_json(
+            &router,
+            "/api/connections",
+            &admin,
+            json!({ "name": name, "base_url": url, "kind": kind, "priority": priority }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+    let (_, created) = post_json(&router, "/api/keys", &admin, json!({ "name": "k" })).await;
+    let key = created["key"].as_str().unwrap().to_string();
+    let messages = json!([
+        { "role": "developer", "content": "be brief" },
+        { "role": "user", "content": "hi" }
+    ]);
+
+    let response = gateway_call(
+        &router,
+        &key,
+        json!({ "messages": messages, "reasoning_effort": "high" }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let sent = seen.lock().unwrap()[0].clone();
+    assert_eq!(
+        sent["messages"], messages,
+        "the strict target's rewrite reached the plain one"
+    );
+    assert_eq!(sent["reasoning_effort"], "high");
+}
+
+// A target that does not understand `stream_options` is not asked for a usage chunk; its stream is recorded from
+// the estimate, with the row saying so, rather than the request being dropped as unsupported.
+#[tokio::test]
+async fn a_stream_to_a_strict_target_asks_for_no_usage_chunk_and_records_an_estimate() {
+    let st = test_state().await;
+    let router = build_router(st.clone());
+    let (key, upstream) = strict_setup(&router, 0, ROLE_ENUM_REJECTION).await;
+
+    let response = gateway_call(
+        &router,
+        &key,
+        json!({
+            "messages": [{ "role": "user", "content": "hi" }],
+            "stream": true,
+            "stream_options": { "include_usage": true }
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.headers()[header::CONTENT_TYPE],
+        "text/event-stream"
+    );
+    let sent = upstream.seen.lock().unwrap()[0].clone();
+    assert!(
+        sent.get("stream_options").is_none(),
+        "the strict target was asked for a usage chunk it does not understand"
+    );
+    let _ = response.into_body().collect().await.unwrap().to_bytes();
+    let usage = recorded_usage(&st.pool).await;
+    assert_eq!(usage.len(), 1);
+    assert_eq!(usage[0]["estimated"], true);
+    assert_eq!(usage[0]["streamed"], true);
+}
+
+// A target that already accepts the developer role keeps receiving it, and its fields are not taken away, so for
+// this body the translation layer changes nothing for a plain OpenAI-compatible connection.
+#[tokio::test]
+async fn a_permissive_target_still_receives_the_developers_dialect() {
+    let seen: Arc<std::sync::Mutex<Vec<Value>>> = Arc::default();
+    let recorder = seen.clone();
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let seen = recorder.clone();
+            async move {
+                seen.lock().unwrap().push(body.clone());
+                Json(body)
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let st = test_state().await;
+    let router = build_router(st.clone());
+    let admin = register(&router, "ada").await;
+    let (status, _) = post_json(
+        &router,
+        "/api/connections",
+        &admin,
+        json!({ "name": "plain", "base_url": base_url }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let (_, created) = post_json(&router, "/api/keys", &admin, json!({ "name": "k" })).await;
+    let key = created["key"].as_str().unwrap().to_string();
+    let messages = json!([
+        { "role": "developer", "content": "be brief" },
+        { "role": "user", "content": "hi" },
+        { "role": "developer", "content": "late" }
+    ]);
+
+    let response = gateway_call(
+        &router,
+        &key,
+        json!({
+            "messages": messages,
+            "reasoning_effort": "high",
+            "tool_choice": "required"
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let sent = seen.lock().unwrap()[0].clone();
+    assert_eq!(sent["messages"], messages, "the roles were not changed");
+    assert_eq!(sent["reasoning_effort"], "high");
+    assert_eq!(sent["tool_choice"], "required");
+}
+
+// A target whose capability table says it is strict can still refuse the normalised payload, because the table is
+// a description and the upstream is the authority. One retry with the most conservative dialect is allowed; the
+// second answer is passed on.
+#[tokio::test]
+async fn a_role_enum_refusal_is_retried_exactly_once() {
+    let st = test_state().await;
+    let router = build_router(st.clone());
+    let (key, upstream) = strict_setup(&router, 1, ROLE_ENUM_REJECTION).await;
+
+    let response = gateway_call(
+        &router,
+        &key,
+        json!({
+            "messages": [
+                { "role": "developer", "content": "be brief" },
+                { "role": "user", "content": "hi" }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        upstream.attempts.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "the request was sent once and retried once"
+    );
+    let messages = sent_messages(&upstream, 1);
+    let roles: Vec<&str> = messages
+        .iter()
+        .map(|message| message["role"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        roles,
+        ["system", "user"],
+        "the retry is the aggressive shape"
+    );
+}
+
+// When the retry is refused for the same reason, retrying again would only ask twice more. The answer is the
+// target's status with the normalised diff in it, so the mismatch is fixable from the error.
+#[tokio::test]
+async fn a_second_role_refusal_surfaces_the_normalised_diff_and_stops() {
+    let st = test_state().await;
+    let router = build_router(st.clone());
+    let (key, upstream) = strict_setup(&router, 2, ROLE_ENUM_REJECTION).await;
+
+    let response = gateway_call(
+        &router,
+        &key,
+        json!({
+            "messages": [
+                { "role": "developer", "content": "be brief" },
+                { "role": "user", "content": "hi" }
+            ],
+            "reasoning_effort": "high"
+        }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        upstream.attempts.load(std::sync::atomic::Ordering::SeqCst),
+        2,
+        "a validation error is never retried twice"
+    );
+    let error = json_body(response).await;
+    assert_eq!(error["error"]["type"], "upstream_rejected");
+    let message = error["error"]["message"].as_str().unwrap();
+    assert!(message.contains("roles=["), "{message}");
+    assert!(message.contains("dropped=[reasoning_effort]"), "{message}");
+}
+
+// A validation error that is not about a role is passed on as it is: retrying it with another dialect would only
+// send a request that is wrong for a reason the translation layer cannot fix.
+#[tokio::test]
+async fn a_validation_error_that_is_not_about_roles_is_not_retried() {
+    let st = test_state().await;
+    let router = build_router(st.clone());
+    let (key, upstream) = strict_setup(
+        &router,
+        10,
+        r#"{"detail":[{"type":"missing","msg":"messages is required"}]}"#,
+    )
+    .await;
+
+    let response = gateway_call(
+        &router,
+        &key,
+        json!({ "messages": [{ "role": "user", "content": "hi" }] }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        upstream.attempts.load(std::sync::atomic::Ordering::SeqCst),
+        1
+    );
+}

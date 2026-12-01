@@ -2,6 +2,7 @@ pub mod api;
 pub mod auth;
 pub mod clock;
 pub mod db;
+pub mod dialect;
 pub mod gateway;
 pub mod keys;
 pub mod limits;
