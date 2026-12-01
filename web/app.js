@@ -1049,12 +1049,21 @@ function renderKeys() {
 
 // Connections
 
+// The kinds that name a service rather than the plain OpenAI API are labelled in the table; a kind a newer
+// version wrote and this one does not know is listed as its stored name by the API and gets no label here.
+const CONNECTION_KIND_LABELS = { 'opencode-go': 'OpenCode Go', mistral: 'Mistral' };
+
+function connectionKindLabel(kind) {
+  const label = CONNECTION_KIND_LABELS[kind];
+  return label ? `<br><span class="muted">${label}</span>` : '';
+}
+
 function renderConnections() {
   $('connections-body').innerHTML = state.connections.length
     ? state.connections
         .map(
           (connection) => `<tr>
-            <td><span class="clamp">${esc(connection.name)}</span>${connection.kind === 'opencode-go' ? '<br><span class="muted">OpenCode Go</span>' : ''}</td>
+            <td><span class="clamp">${esc(connection.name)}</span>${connectionKindLabel(connection.kind)}</td>
             <td><span class="clamp">${esc(connection.base_url)}</span></td>
             <td>${esc(connection.default_model || 'the model the client asks for')}</td>
             <td class="num">${esc(connection.priority)}</td>

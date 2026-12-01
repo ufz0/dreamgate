@@ -232,10 +232,11 @@
           <label class="field">Connection name<input name="name" required></label>
           <div class="field">
             <label for="connection-kind">Type</label>
-            <p class="help" id="connection-kind-help">OpenCode Go also gets the user agent and the session header it asks every client for.</p>
+            <p class="help" id="connection-kind-help">OpenCode Go also gets the user agent and the session header it asks every client for. A strict target gets the request shape its schema accepts.</p>
             <select id="connection-kind" name="kind" aria-describedby="connection-kind-help">
               <option value="openai">OpenAI-compatible</option>
               <option value="opencode-go">OpenCode Go</option>
+              <option value="mistral">Mistral (strict)</option>
             </select>
           </div>
           <label class="field">Base URL<input name="base_url" placeholder="http://127.0.0.1:11434" required></label>
