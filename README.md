@@ -681,7 +681,15 @@ URL hash (`#/overview`, `#/activity`, `#/keys`, `#/connections`, `#/connect`, `#
   on from `/v1/models` as well. The table names a connection's type when it is OpenCode Go or Mistral; picking
   OpenCode Go in the form fills in its address when the field is empty, and a Mistral connection's address is
   left for the admin to type, because a Mistral deployment can sit anywhere.
-- **Connect a client** — the base URL, a key picker, a copyable curl request.
+- **Connect a client** — the base URL, a key picker, a model picker and a copyable curl request that already
+  carries the model picked. The models are the list `GET /v1/models` gives that key, read when the view is opened
+  and again for each key picked, and the menu starts on the key's pin, else the default of the connection tried
+  first when the list names it, else the first model in the list; a request that fails over is sent with the
+  default of the connection it reaches, so that start is not a promise. A pinned model is offered even when no
+  list names it or the list could not be read, and the view says that chat is sent with it whichever model is
+  picked. When the list could not be read or is empty and the key pins nothing, the menu says there is no model
+  available, gives the reason, and the request keeps `<model>` for the client to fill in; a list that failed is
+  read again when the view is opened again.
 - **Sandbox** — chat with any model a connection serves, through the same gateway the clients
   use, so the request is recorded like any other. Pick a key and a model from the gateway's
   model list; the answer streams in as it arrives and the conversation stays in this page. A
