@@ -1097,6 +1097,32 @@ function renderConnections() {
         )
         .join('')
     : `<tr><td colspan="7">No connection yet. Add one above. Any endpoint that speaks the OpenAI API works, including llama.cpp, Ollama and vLLM.</td></tr>`;
+  renderConnectionModels();
+}
+
+function renderConnectionModels() {
+  const rows = [];
+  let listsRead = 0;
+  for (const connection of state.connections) {
+    if (!Array.isArray(connection.models)) continue;
+    listsRead += 1;
+    for (const model of connection.models) {
+      rows.push(`<tr><td>${esc(model)}</td><td>${esc(connection.name)}</td></tr>`);
+    }
+  }
+  let message = '';
+  if (!rows.length) {
+    if (!state.connections.length) {
+      message = 'No connection yet. Add one above, then refresh its model list.';
+    } else if (!listsRead) {
+      message = 'No model lists have been read yet. Use Refresh model lists to read them.';
+    } else {
+      message = 'No models are listed by the connections whose lists have been read.';
+    }
+  }
+  $('connection-models-body').innerHTML = rows.length
+    ? rows.join('')
+    : `<tr><td colspan="2">${message}</td></tr>`;
 }
 
 // What a connection did in the last day. A failure is a request it was sent and did not answer, or whose answer
