@@ -130,6 +130,12 @@ impl Connection {
     pub fn lists_without(&self, model: &str) -> bool {
         self.models.is_some() && !self.lists(model)
     }
+
+    // Whether its last check failed, which is all health says: the check is only every 30 seconds, so one
+    // marked down may be answering again.
+    pub fn down(&self) -> bool {
+        self.health == "down"
+    }
 }
 
 // Ollama lists a model under its tag and answers to its name without one, which it reads as `:latest`, so the
@@ -337,12 +343,34 @@ pub async fn candidates(st: &State, preferred: Option<i64>) -> Vec<Connection> {
     // the connections that are not down keep their order — the key's own connection first, then
     // priority — and the ones that are down follow in that same order. Every gateway endpoint reads
     // this one order: a request tries each in turn, after moving back the ones whose list does not
-    // name its model, and the model list names each model after the first connection that lists it.
-    all.sort_by_key(|conn| conn.health == "down");
+    // name its model, and the model list names each model after the first connection that is not marked
+    // down and lists it, so the order the model list gives is this one with those left out.
+    all.sort_by_key(|conn| conn.down());
     all
 }
 
-pub async fn check(st: &State, connection: &Connection) -> StatusCode {
+// What a check read: the status the connection answered with, and the model list this check could read to
+// give it. No list is not one kind of thing: a connection that did not answer, or whose body could not be
+// read to its end, keeps the list it gave last, while one that answered with a list in a shape this does not
+// read is stored as no list at all. Both come back as no list here, and the read an admin asks for reports
+// them alike, because what it answers with is what this check read and not what stands in the row after it.
+pub struct Checked {
+    pub status: StatusCode,
+    pub listed: Option<Vec<Listed>>,
+}
+
+impl Checked {
+    // The health the status leaves, which is what the check is read by both on the page and at its endpoint.
+    pub fn health(&self) -> &'static str {
+        if self.status.is_success() {
+            "ok"
+        } else {
+            "down"
+        }
+    }
+}
+
+pub async fn check(st: &State, connection: &Connection) -> Checked {
     let url = endpoint(&connection.base_url, "models");
     let result = authorized(st.http.get(&url), connection, None)
         .timeout(Duration::from_secs(10))
@@ -372,7 +400,10 @@ pub async fn check(st: &State, connection: &Connection) -> StatusCode {
                 .bind(connection.id)
                 .execute(&st.pool)
                 .await;
-        return status;
+        return Checked {
+            status,
+            listed: None,
+        };
     }
     let Some(body) = body else {
         let _ =
@@ -381,9 +412,15 @@ pub async fn check(st: &State, connection: &Connection) -> StatusCode {
                 .bind(connection.id)
                 .execute(&st.pool)
                 .await;
-        return status;
+        return Checked {
+            status,
+            listed: None,
+        };
     };
-    let models = listed_models(&body).and_then(|models| serde_json::to_string(&models).ok());
+    let listed = listed_models(&body);
+    let models = listed
+        .as_ref()
+        .and_then(|models| serde_json::to_string(models).ok());
     let _ = sqlx::query(
         "UPDATE connections SET health = 'ok', last_checked_at = ?, models = ? WHERE id = ?",
     )
@@ -392,7 +429,7 @@ pub async fn check(st: &State, connection: &Connection) -> StatusCode {
     .bind(connection.id)
     .execute(&st.pool)
     .await;
-    status
+    Checked { status, listed }
 }
 
 #[derive(Deserialize)]
@@ -578,16 +615,89 @@ pub async fn health_check(
         return error(StatusCode::NOT_FOUND, "not_found", "connection not found");
     };
     let connection = row_to_connection(&row);
-    let status = check(&st, &connection).await;
-    Json(json!({ "id": connection.id, "health": if status.is_success() { "ok" } else { "down" } }))
-        .into_response()
+    let checked = check(&st, &connection).await;
+    Json(json!({ "id": connection.id, "health": checked.health() })).into_response()
 }
 
 // A round of health checks used to take one connection at a time, so a connection that does not answer held
 // the health of every other one behind its own timeout. They run at once now, bounded by a small number,
 // because a health check is still a request to a connection that may already be working and the round should
-// not read as traffic. A slow connection can only delay its own row now.
+// not read as traffic. A slow connection can only delay its own row now. The bound is the one the read an
+// admin asks for below runs under, for the same reason.
 const MAX_HEALTH_CHECKS_AT_ONCE: usize = 8;
+
+// The list a client is served is what each connection listed at its last check, and the round reads every 30
+// seconds, so a model an upstream serves from one moment to the next is not there until the next round does.
+// An admin can ask for that read now rather than wait for it. Only the connections that are turned on are
+// read, because the model list is merged from those alone, and they are read at once under the round's bound:
+// a read is still a request to connections that may be answering. What each check read is answered with, so
+// a list that stays where it was says why — the connection did not answer, or answered with a list in no
+// shape this reads — rather than leaving the admin to wait for the next round to find out.
+pub async fn refresh_models(AxumState(st): AxumState<State>, caller: Caller) -> Response {
+    if caller.role != "admin" {
+        return error(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "only an admin can read the model lists again",
+        );
+    }
+    let rows = sqlx::query(
+        "SELECT id, name, base_url, api_key, default_model, enabled, priority, health, last_checked_at, \
+         max_concurrent, models, kind FROM connections WHERE enabled = 1 ORDER BY priority ASC, id ASC",
+    )
+    .fetch_all(&st.pool)
+    .await
+    .unwrap_or_default();
+    let gate = Arc::new(Semaphore::new(MAX_HEALTH_CHECKS_AT_ONCE));
+    let mut running = JoinSet::new();
+    for (order, row) in rows.iter().enumerate() {
+        let connection = row_to_connection(row);
+        let gate = gate.clone();
+        let st = st.clone();
+        running.spawn(async move {
+            let Ok(_slot) = gate.acquire_owned().await else {
+                return None;
+            };
+            let id = connection.id;
+            let name = connection.name.clone();
+            Some((order, id, name, check(&st, &connection).await))
+        });
+    }
+    let mut read = Vec::new();
+    while let Some(joined) = running.join_next().await {
+        match joined {
+            Ok(Some(entry)) => read.push(entry),
+            Ok(None) => {}
+            // A check that stopped leaves its connection unreported and the list it gave last standing,
+            // rather than ending the read for the others.
+            Err(err) => {
+                tracing::error!("a model list could not be read and is left as it was: {err}")
+            }
+        }
+    }
+    // The checks run at once, so the answer is put back in the order the connections were read in.
+    read.sort_by_key(|(order, _, _, _)| *order);
+    Json(json!({
+        "connections": read
+            .into_iter()
+            .map(|(_, id, name, checked)| {
+                let health = checked.health();
+                json!({
+                    "id": id,
+                    "name": name,
+                    "health": health,
+                    // How many models the list this check read named, and none when it read no list: the
+                    // connection did not answer, its body could not be read to its end, or what it answered
+                    // with was no list this reads. Which of the three it was is not told here, and the list
+                    // in the row after it is not what this reports: the first two leave the last one
+                    // standing and the third leaves none.
+                    "models_read": checked.listed.as_ref().map(|listed| listed.len()),
+                })
+            })
+            .collect::<Vec<_>>(),
+    }))
+    .into_response()
+}
 
 // The rounds run for the life of the process and nothing waits on them, so a panic in one would end
 // health checking without a word: every connection would keep the health it had, and one marked down
