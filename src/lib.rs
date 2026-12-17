@@ -63,6 +63,10 @@ pub fn build_router(st: State) -> Router {
         )
         .route("/connections/{id}", routing::delete(registry::remove))
         .route(
+            "/connections/refresh-models",
+            routing::post(registry::refresh_models),
+        )
+        .route(
             "/connections/{id}/check",
             routing::post(registry::health_check),
         )

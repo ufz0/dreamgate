@@ -258,6 +258,10 @@
           </div>
           <button type="submit">Add connection</button>
         </form>
+        <p>
+          <button type="button" class="link" data-refresh-models>Refresh model lists</button>
+          <span class="note" id="refresh-models-note" hidden></span>
+        </p>
         <div class="table">
           <table id="connections">
             <thead>
@@ -282,6 +286,7 @@
           </li>
           <li>
             <h3>Model</h3>
+            <div class="value-line"><div class="menu-wrap" id="connect-model-menu"></div></div>
             <p class="note" id="connect-model">Create a key first.</p>
           </li>
         </ol>

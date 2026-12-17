@@ -1452,14 +1452,20 @@ async fn admitted_request(
 }
 
 // The models the connections listed at their last checks, each once, in the order of the key's connections,
-// and named after the first connection that lists it. A connection whose list has not been read is left out,
-// because what it serves is not known; nothing is made up for it. What is written is what that connection's list
-// said: the id and the time the model was made, when it gave one, and the connection as its owner in place of
-// the upstream's, which differs between upstreams for the same model.
+// and named after the first connection that is up and lists it. A connection whose list has not been read is
+// left out, because what it serves is not known; nothing is made up for it. A connection marked down is left
+// out as well, so a model only it lists is not offered at all: the list is what a client is given to choose
+// from, and a model whose only server was not answering is not one to offer. A model another connection that
+// is up lists stays and is named after that one, so one provider going down takes its own models out and
+// leaves the shared ones. What is left out is only what is offered: a request for a model the list leaves out
+// still reaches a connection marked down, which is tried after the ones that are not
+// (`registry::candidates`). What is written is what that connection's list said: the id and the time the
+// model was made, when it gave one, and the connection as its owner in place of the upstream's, which differs
+// between upstreams for the same model.
 fn merged_models(candidates: &[registry::Connection]) -> Response {
     let mut seen = std::collections::HashSet::new();
     let mut data = Vec::new();
-    for conn in candidates {
+    for conn in candidates.iter().filter(|conn| !conn.down()) {
         for model in conn.models.iter().flatten() {
             if seen.insert(model.id.as_str()) {
                 let mut entry = json!({ "id": model.id, "object": "model", "owned_by": conn.name });

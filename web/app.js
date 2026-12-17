@@ -77,6 +77,14 @@ const state = {
   live: null,
   view: 'overview',
   connectKey: null,
+  // What the Connect view offers as models: the ids read for one key, which key that was, the model picked,
+  // and the key a read is under way for. A list that was read for another key is never shown for this one.
+  connectModels: [],
+  connectModelNote: '',
+  connectModelsFor: null,
+  connectModelsReading: null,
+  connectReadSeq: 0,
+  connectModel: null,
   theme: 'system',
   // The entry screen falls back to offering Register when the setting could not be read, so a
   // first account is never blocked by a failed request.
@@ -218,9 +226,18 @@ function chooseOption(option) {
   }
   if (wrap.dataset.name === 'connect-key') {
     state.connectKey = option.dataset.value;
+    // The model picked was one of the last key's list, and what a key resolves to differs between keys, so
+    // the new key starts from its own.
+    state.connectModel = null;
     // Copied was about the key that was showing, so it does not carry over to the one just picked.
     restoreLabel($('connect-copy'));
     renderConnect();
+  }
+  if (wrap.dataset.name === 'connect-model') {
+    state.connectModel = option.dataset.value;
+    // Only the snippet follows: the menu already shows the choice, and drawing it again would drop the focus
+    // it has.
+    renderConnectSnippet();
   }
   if (wrap.dataset.name === 'sandbox-key') {
     state.sandboxKey = option.dataset.value;
@@ -270,6 +287,9 @@ function route() {
   // A model list comes from the upstream, so it is read when the Sandbox is opened rather than
   // on every page load.
   if (state.view === 'sandbox' && !state.models.length && state.keys.length) loadModels().then(() => renderSandbox());
+  // Models are connections' to add and to lose, so the list a Connect view showed before is read again when it
+  // is opened, and stays on screen until the new one lands.
+  if (state.view === 'connect' && connectedKey()) loadConnectModels(connectedKey());
   if (state.view === 'connections') loadConnectionFigures().then(() => state.view === 'connections' && renderConnections());
   if (state.view === 'activity' && !state.activity.loaded && !state.activity.loading) {
     loadActivity(false)
@@ -1106,6 +1126,38 @@ function modelsNote(models) {
   return `<span class="muted" title="${esc(models.join(', '))}">${label}</span>`;
 }
 
+// The list a client is served is what each connection listed at its last check, which the health round reads
+// every 30 seconds, so a model an upstream serves from one moment to the next is not there until the next
+// round does. This asks for that read now and says what it read, because a count that does not move is the
+// question an admin has: the connection is down, or it answered and no list could be read from what it said.
+async function refreshModelLists() {
+  const button = document.querySelector('[data-refresh-models]');
+  const note = $('refresh-models-note');
+  button.disabled = true;
+  try {
+    const result = await api('/api/connections/refresh-models', { method: 'POST' });
+    const lists = result.connections || [];
+    await refresh('connections');
+    // What the Sandbox offers is a list read from the gateway and kept while the page is open, so it is let
+    // go here and read again when the view is opened. The Connect view reads its own every time it is opened.
+    state.models = [];
+    note.hidden = false;
+    note.textContent = lists.length
+      ? lists.map(modelsRead).join(' · ')
+      : 'Nothing was read: no connection is turned on, or the read could not be made.';
+  } catch (err) {
+    report(err);
+  } finally {
+    button.disabled = false;
+  }
+}
+
+function modelsRead(connection) {
+  if (connection.health === 'down') return `${connection.name} is down, so no list was read from it`;
+  if (typeof connection.models_read !== 'number') return `${connection.name} answered but no list could be read from it`;
+  return `${connection.name} lists ${connection.models_read === 1 ? '1 model' : `${nf.format(connection.models_read)} models`}`;
+}
+
 // Connect a client
 
 function renderConnect() {
@@ -1120,19 +1172,97 @@ function renderConnect() {
     'API key',
   );
 
-  const key = state.keys.find((k) => k.key === state.connectKey) || state.keys[0];
-  $('connect-model').textContent = key
-    ? key.model
-      ? `This key resolves to ${key.model} for chat and completions; an embedding uses the model the client names. Use GET ${base}/models to see the models the connections serve.`
-      : `Use whatever the key resolves to, or list it with GET ${base}/models.`
-    : 'Create a key first. The key is what the client sends.';
+  const key = connectedKey();
+  // The list is read for the key shown, so a key with none yet, or one that was rotated or swapped for
+  // another, asks for its own here rather than showing the last one's.
+  if (key && state.connectModelsFor !== connectListId(key)) loadConnectModels(key);
 
-  $('connect-curl').textContent = key
-    ? `curl ${base}/chat/completions \\\n  -H "authorization: Bearer ${key.key}" \\\n  -H 'content-type: application/json' \\\n  -d '{"model":"<model>","messages":[{"role":"user","content":"hi"}]}'`
-    : 'No key yet. Create one on the Keys page.';
+  const options = connectModelOptions(key);
+  if (!options.some((o) => o.value === state.connectModel)) state.connectModel = preferredModel(key, options);
+  renderMenu($('connect-model-menu'), 'connect-model', options, state.connectModel, 'Model');
+  renderConnectSnippet();
 
   $('connect-copy').dataset.copy = key ? key.key : '';
   $('connect-copy').disabled = !key;
+}
+
+// The key the Connect view is showing: the one picked, or the first when none is or the one picked is gone.
+function connectedKey() {
+  return state.keys.find((k) => k.key === state.connectKey) || state.keys[0];
+}
+
+// The list a key is served is what a client reads from GET /v1/models with it, so the view takes the models
+// from there and not from the connections' own lists, because which connections a key may use, and so which
+// lists count, is the gateway's to say. A list is only shown for the key it was read for; until it lands the
+// menu says it is being read.
+function connectModelOptions(key) {
+  if (!key) return [{ value: '', label: 'no model available' }];
+  if (state.connectModelsFor !== connectListId(key)) return [{ value: '', label: 'reading the models…' }];
+  // A pinned model is served whether or not a list names it, so it is offered either way.
+  const ids = key.model && !state.connectModels.includes(key.model) ? [key.model, ...state.connectModels] : state.connectModels;
+  return ids.length ? ids.map((id) => ({ value: id, label: id })) : [{ value: '', label: 'no model available' }];
+}
+
+// Where the menu starts: the key's own pin, else the default of the connection tried first, as far as the list
+// names it, and otherwise the first the list gives. The default is a starting point and not a promise, because a
+// request that fails over is sent with the default of the connection it reaches.
+function preferredModel(key, options) {
+  const ids = options.map((o) => o.value);
+  const resolved = [key?.model, key ? firstConnection(key)?.default_model : null].find((id) => id && ids.includes(id));
+  return resolved ?? ids[0];
+}
+
+// What a list was read for: the key and the connection it is bound to, because binding a key to another
+// connection changes which models it is served, and its secret changing is a new key as far as the list goes.
+function connectListId(key) {
+  return `${key.key}:${key.connection_id ?? ''}`;
+}
+
+async function loadConnectModels(key) {
+  const id = connectListId(key);
+  if (state.connectModelsReading === id) return;
+  state.connectModelsReading = id;
+  // Each read takes a number, and only the latest one is taken in: a key picked, left and picked again starts a
+  // second read for the same list, and the slower of the two must not be the one that stays.
+  const seq = ++state.connectReadSeq;
+  const read = await readModels(key.key);
+  if (seq !== state.connectReadSeq) return;
+  state.connectModelsReading = null;
+  // Another key was picked while this list was on its way, and the read for that key is the one that counts.
+  const shown = connectedKey();
+  if (!shown || connectListId(shown) !== id) return;
+  state.connectModels = read.models;
+  state.connectModelNote = read.note;
+  state.connectModelsFor = id;
+  renderConnect();
+}
+
+// The curl request and the note under the model menu, which change with the model picked. The model goes in as
+// the request body writes it, so an id with a quote in it stays one string, and the body sits in single quotes
+// for the shell, so a single quote in it is closed, escaped and opened again.
+function renderConnectSnippet() {
+  const key = connectedKey();
+  const base = `${location.origin}/v1`;
+  const model = state.connectModel || '<model>';
+  const body = JSON.stringify({ model, messages: [{ role: 'user', content: 'hi' }] }).replaceAll("'", "'\\''");
+
+  const notes = [];
+  if (!key) notes.push('Create a key first. The key is what the client sends.');
+  else if (state.connectModelsFor !== connectListId(key)) notes.push('Reading the models this key is served…');
+  else {
+    if (state.connectModelNote) notes.push(state.connectModelNote);
+    if (key.model) {
+      notes.push(`This key is pinned to ${key.model}: chat and completions are sent with it whichever model a client names, and an embedding uses the model the client names.`);
+    } else if (!state.connectModelNote) {
+      // Said only of a list that was read, so a read that failed is not followed by words about what it lists.
+      notes.push(`These are the models GET ${base}/models lists for this key. A connection that has a default model sends it in place of the model a client names.`);
+    }
+  }
+  $('connect-model').textContent = notes.join(' ');
+
+  $('connect-curl').textContent = key
+    ? `curl ${base}/chat/completions \\\n  -H "authorization: Bearer ${key.key}" \\\n  -H 'content-type: application/json' \\\n  -d '${body}'`
+    : 'No key yet. Create one on the Keys page.';
 }
 
 // Sandbox. Chat through the same gateway a client uses, so the key is sent as the Bearer
@@ -1146,12 +1276,19 @@ async function loadModels() {
     state.modelNote = 'Create a key first. The Sandbox sends it as the Bearer token.';
     return;
   }
+  ({ models: state.models, note: state.modelNote } = await readModels(key));
+}
+
+// The models a key is served, read as a client reads them. The Sandbox and the Connect view both go through
+// here, so the two offer what GET /v1/models answers for the key and nothing of their own. A list that could
+// not be read comes back empty with the reason, never as a list of nothing that looks like an answer.
+async function readModels(key) {
   try {
     const data = await api('/v1/models', { headers: { authorization: `Bearer ${key}` } });
-    state.models = (data.data ?? []).map((model) => model.id);
-    if (!state.models.length) state.modelNote = 'No connection listed any models. Check them on the Connections page.';
+    const models = (data.data ?? []).map((model) => model.id);
+    return { models, note: models.length ? '' : 'No connection listed any models. Check them on the Connections page.' };
   } catch (err) {
-    state.modelNote = String(err?.message || 'The model list could not be read.');
+    return { models: [], note: String(err?.message || 'The model list could not be read.') };
   }
 }
 
@@ -2006,6 +2143,10 @@ document.addEventListener('click', async (event) => {
     } catch (err) {
       report(err);
     }
+    return;
+  }
+  if (button.hasAttribute('data-refresh-models')) {
+    await refreshModelLists();
     return;
   }
   if (button.dataset.drop) {

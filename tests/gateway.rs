@@ -5886,6 +5886,98 @@ async fn a_health_check_keeps_the_model_list_it_read() {
     assert_eq!(dead["models"], json!(["kept"]));
 }
 
+// The round reads every connection's list every 30 seconds, so a model an upstream serves from one moment to
+// the next is not in the list until the next round does. An admin can ask for that read now, and the answer
+// says what each check read: how many models its list named, and none when the connection did not answer or
+// answered with a list in no shape the gateway reads. Only the connections that are turned on are read, and
+// only an admin may ask for it.
+#[tokio::test]
+async fn the_model_lists_can_be_read_again_before_the_next_round() {
+    let st = test_state().await;
+    let router = build_router(st.clone());
+    let base_url = mock_upstream().await;
+    let unlisted_url = unlisted_upstream().await;
+    let cookie = register(&router, "ada").await;
+    // The order the connections are made in is not the order the read is answered in: the answer follows the
+    // order of the table.
+    for (name, url, priority) in [
+        ("listed", base_url.as_str(), 2),
+        ("unlisted", unlisted_url.as_str(), 0),
+        ("dead", "http://127.0.0.1:1", 1),
+        ("off", base_url.as_str(), 3),
+    ] {
+        post_json(
+            &router,
+            "/api/connections",
+            &cookie,
+            json!({ "name": name, "base_url": url, "priority": priority }),
+        )
+        .await;
+    }
+    assert_eq!(
+        connection_named(&router, &cookie, "listed").await["models"],
+        Value::Null
+    );
+    // The upstream that answers with a list in no shape the gateway reads leaves the row with none, so a list
+    // standing before the read does not stand through it.
+    let unlisted = connection_named(&router, &cookie, "unlisted").await;
+    set_models(&st.pool, &unlisted, Some(json!(["stale"]))).await;
+    let off = connection_named(&router, &cookie, "off").await;
+    sqlx::query("UPDATE connections SET enabled = 0 WHERE id = ?")
+        .bind(off["id"].as_i64().unwrap())
+        .execute(&st.pool)
+        .await
+        .unwrap();
+
+    open_registration(&router, &cookie).await;
+    no_approval(&router, &cookie).await;
+    let member = register(&router, "bob").await;
+    let (status, _) = post_json(
+        &router,
+        "/api/connections/refresh-models",
+        &member,
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let (status, read) = post_json(
+        &router,
+        "/api/connections/refresh-models",
+        &cookie,
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let read = read["connections"].as_array().unwrap();
+    let names: Vec<&str> = read
+        .iter()
+        .map(|connection| connection["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["unlisted", "dead", "listed"]);
+    let of = |name: &str| {
+        read.iter()
+            .find(|connection| connection["name"] == name)
+            .cloned()
+            .unwrap()
+    };
+    assert_eq!(of("listed")["health"], "ok");
+    assert_eq!(of("listed")["models_read"], 1);
+    assert_eq!(of("unlisted")["health"], "ok");
+    assert_eq!(of("unlisted")["models_read"], Value::Null);
+    assert_eq!(of("dead")["health"], "down");
+    assert_eq!(of("dead")["models_read"], Value::Null);
+    // What a check read is what the table and the model list read after it.
+    assert_eq!(
+        connection_named(&router, &cookie, "listed").await["models"],
+        json!(["test-model"])
+    );
+    assert_eq!(
+        connection_named(&router, &cookie, "unlisted").await["models"],
+        Value::Null
+    );
+}
+
 async fn routed_to(router: &Router, pool: &SqlitePool, key: &str, model: &str) -> i64 {
     let before = sqlx::query("SELECT COUNT(*) AS n FROM usage")
         .fetch_one(pool)
@@ -6288,10 +6380,12 @@ async fn a_list_that_breaks_off_keeps_the_last_one() {
     );
 }
 
-// The merged list passes on the time a model was made when its connection's list gave one, includes the list of
-// a connection marked down, and leaves out a connection whose list was never read.
+// The merged list passes on the time a model was made when its connection's list gave one, leaves out a model
+// only a connection marked down lists, keeps one that connection and one that is up both list, and leaves out
+// a connection whose list was never read.
 #[tokio::test]
-async fn the_model_list_passes_on_dates_and_includes_a_connection_marked_down() {
+async fn the_model_list_passes_on_dates_and_leaves_out_a_model_only_a_connection_marked_down_lists()
+{
     let st = test_state().await;
     let router = build_router(st.clone());
     let base_url = mock_upstream().await;
@@ -6308,12 +6402,17 @@ async fn the_model_list_passes_on_dates_and_includes_a_connection_marked_down() 
         connections.push(created);
     }
     sqlx::query("UPDATE connections SET models = ? WHERE id = ?")
-        .bind(r#"[{"id":"dated-model","created":1700000000}]"#)
+        .bind(r#"[{"id":"dated-model","created":1700000000},{"id":"shared"}]"#)
         .bind(connections[0]["id"].as_i64().unwrap())
         .execute(&st.pool)
         .await
         .unwrap();
-    set_models(&st.pool, &connections[1], Some(json!(["down-model"]))).await;
+    set_models(
+        &st.pool,
+        &connections[1],
+        Some(json!(["down-model", "shared"])),
+    )
+    .await;
     mark_health(&st.pool, &connections[1], "down").await;
     let (_, created) = post_json(&router, "/api/keys", &cookie, json!({ "name": "k" })).await;
     let body = json_body(models_call(&router, created["key"].as_str().unwrap()).await).await;
@@ -6321,9 +6420,15 @@ async fn the_model_list_passes_on_dates_and_includes_a_connection_marked_down() 
         body["data"],
         json!([
             { "id": "dated-model", "object": "model", "owned_by": "dated", "created": 1700000000 },
-            { "id": "down-model", "object": "model", "owned_by": "down" },
+            { "id": "shared", "object": "model", "owned_by": "dated" },
         ])
     );
+
+    // With every connection marked down no connection that is up lists a model, so the list is empty rather
+    // than the models of a connection that was not answering.
+    mark_health(&st.pool, &connections[0], "down").await;
+    let empty = json_body(models_call(&router, created["key"].as_str().unwrap()).await).await;
+    assert_eq!(empty["data"], json!([]));
 }
 
 // A connection that fails a request is written down against it, and when the request goes on to another

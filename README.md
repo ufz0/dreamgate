@@ -377,10 +377,18 @@ id, is kept as no list rather than as the part that could be read. A connection 
 list could not be read to its end, keeps the list it gave last.
 
 The model list, `GET /v1/models`, is those lists merged: each model once, in the order of the key's connections,
-and named (`owned_by`) after the first connection that lists it, with the time it was made (`created`) when that
-connection's list gave one. A connection whose list has not been read is left out of it, and one marked down is
-not. When no connection's list has been read yet, the list is asked of the first connection in the order,
-without falling over to the next.
+and named (`owned_by`) after the first connection that is up and lists it, with the time it was made
+(`created`) when that connection's list gave one. A connection whose list has not been read is left out of it,
+because what it serves is not known, and one marked down is left out too, so a model only that one lists is not
+offered at all: the list is what a client is given to choose from, and a model whose only server was not
+answering is not one to offer. A model two connections list stays while either of them is up and is named
+after the first of them that is, so a provider going down takes its own models out and leaves the shared ones,
+and when every connection is marked down the list is empty. What is left out is only what is offered — a
+request for a model the list leaves out still reaches a connection marked down, which is tried after the ones
+that are not. When no connection's list has been read yet, the list is asked of the first connection in the
+order, without falling over to the next; a list read only by a connection marked down counts as one that has
+been read, so the answer is then the empty list rather than a list asked of a connection whose own was never
+read.
 
 A recorded row also carries what the engine said about the request itself, when it said anything:
 the part of the prompt served from its cache, and how long reading the prompt took against how long
@@ -651,9 +659,13 @@ URL hash (`#/overview`, `#/activity`, `#/keys`, `#/connections`, `#/connect`, `#
 - **Connections** — add and health-check upstreams. A connection that no check has reached yet reads "not
   checked yet" rather than down, here and in the gate readout on the Overview, because the gateway only puts
   one whose check failed behind the others. Beside its health is how many models its last list named, with the
-  names on hover, or "models unknown" when no list has been read. A column shows each connection's last 24
-  hours, from `/api/stats/connections`, read when the view is opened rather than with every page, because it
-  reads a day of rows; a read that fails says so in the column and leaves the rest of the page as it is. The
+  names on hover, or "models unknown" when no list has been read. The round reads those lists every 30 seconds,
+  and **Refresh model lists** asks for that read now instead of waiting for the next round, saying what each
+  check read: how many models its list named, that the connection is down, or that it answered and no list
+  could be read from what it said. Only an admin can ask for it, and only the connections that are turned on
+  are read, because the model list is merged from those alone. A column shows each connection's last 24 hours,
+  from `/api/stats/connections`, read when the view is opened rather than with every page, because it reads a
+  day of rows; a read that fails says so in the column and leaves the rest of the page as it is. The
   column shows the requests the connection answered and how many of those answers were errors; how often it
   failed a request it was sent — it could not be reached or gave no answer, its answer broke off, or its
   stream went quiet for the stall window — and how many of those requests were passed on to another
@@ -681,7 +693,15 @@ URL hash (`#/overview`, `#/activity`, `#/keys`, `#/connections`, `#/connect`, `#
   on from `/v1/models` as well. The table names a connection's type when it is OpenCode Go or Mistral; picking
   OpenCode Go in the form fills in its address when the field is empty, and a Mistral connection's address is
   left for the admin to type, because a Mistral deployment can sit anywhere.
-- **Connect a client** — the base URL, a key picker, a copyable curl request.
+- **Connect a client** — the base URL, a key picker, a model picker and a copyable curl request that already
+  carries the model picked. The models are the list `GET /v1/models` gives that key, read when the view is opened
+  and again for each key picked, and the menu starts on the key's pin, else the default of the connection tried
+  first when the list names it, else the first model in the list; a request that fails over is sent with the
+  default of the connection it reaches, so that start is not a promise. A pinned model is offered even when no
+  list names it or the list could not be read, and the view says that chat is sent with it whichever model is
+  picked. When the list could not be read or is empty and the key pins nothing, the menu says there is no model
+  available, gives the reason, and the request keeps `<model>` for the client to fill in; a list that failed is
+  read again when the view is opened again.
 - **Sandbox** — chat with any model a connection serves, through the same gateway the clients
   use, so the request is recorded like any other. Pick a key and a model from the gateway's
   model list; the answer streams in as it arrives and the conversation stays in this page. A
@@ -909,7 +929,9 @@ marked down that lists it going ahead of one that is up and does not, a connecti
 model being the ones matched, a connection's default moving no other connection for a model no list names,
 `:latest` matched both ways, a list with an entry without an id read as none and an empty one kept, a list that
 breaks off leaving the last one, the model list merging the lists in the order a key reaches them with the dates
-a check read and a connection marked down included, the activity history paged by row with each page
+a check read, a model only a connection marked down lists left out while one two connections list is kept and
+the list left empty when every connection is marked down, the model lists read again on demand with what each
+check read and an account that is not an admin refused, the activity history paged by row with each page
 naming the next, narrowed by key, account, model, outcome and whole UTC days, a member's history being
 its own and another account's refused, a filter that cannot be read refused, the CSV export carrying
 every matching row across the pages it is read in with empty cells for what nothing reported, quoting
