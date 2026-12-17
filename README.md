@@ -662,8 +662,11 @@ URL hash (`#/overview`, `#/activity`, `#/keys`, `#/connections`, `#/connect`, `#
 - **Connections** — add and health-check upstreams. A connection that no check has reached yet reads "not
   checked yet" rather than down, here and in the gate readout on the Overview, because the gateway only puts
   one whose check failed behind the others. Beside its health is how many models its last list named, with the
-  names on hover, or "models unknown" when no list has been read. The round reads those lists every 30 seconds,
-  and **Refresh model lists** asks for that read now instead of waiting for the next round, saying what each
+  names on hover, or "models unknown" when no list has been read. Below the connection table, **Models by
+  connection** lists each model in the last readable list with the connection that listed it; a model listed by
+  several connections has a row for each, and a connection whose list is unknown is not shown as an empty list.
+  The round reads those lists every 30 seconds, and **Refresh model lists** asks for that read now instead of
+  waiting for the next round, saying what each
   check read: how many models its list named, that the connection is down, or that it answered and no list
   could be read from what it said. Only an admin can ask for it, and only the connections that are turned on
   are read, because the model list is merged from those alone. A column shows each connection's last 24 hours,
