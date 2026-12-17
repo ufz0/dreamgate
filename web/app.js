@@ -1126,6 +1126,38 @@ function modelsNote(models) {
   return `<span class="muted" title="${esc(models.join(', '))}">${label}</span>`;
 }
 
+// The list a client is served is what each connection listed at its last check, which the health round reads
+// every 30 seconds, so a model an upstream serves from one moment to the next is not there until the next
+// round does. This asks for that read now and says what it read, because a count that does not move is the
+// question an admin has: the connection is down, or it answered and no list could be read from what it said.
+async function refreshModelLists() {
+  const button = document.querySelector('[data-refresh-models]');
+  const note = $('refresh-models-note');
+  button.disabled = true;
+  try {
+    const result = await api('/api/connections/refresh-models', { method: 'POST' });
+    const lists = result.connections || [];
+    await refresh('connections');
+    // What the Sandbox offers is a list read from the gateway and kept while the page is open, so it is let
+    // go here and read again when the view is opened. The Connect view reads its own every time it is opened.
+    state.models = [];
+    note.hidden = false;
+    note.textContent = lists.length
+      ? lists.map(modelsRead).join(' · ')
+      : 'Nothing was read: no connection is turned on, or the read could not be made.';
+  } catch (err) {
+    report(err);
+  } finally {
+    button.disabled = false;
+  }
+}
+
+function modelsRead(connection) {
+  if (connection.health === 'down') return `${connection.name} is down, so no list was read from it`;
+  if (typeof connection.models_read !== 'number') return `${connection.name} answered but no list could be read from it`;
+  return `${connection.name} lists ${connection.models_read === 1 ? '1 model' : `${nf.format(connection.models_read)} models`}`;
+}
+
 // Connect a client
 
 function renderConnect() {
@@ -2111,6 +2143,10 @@ document.addEventListener('click', async (event) => {
     } catch (err) {
       report(err);
     }
+    return;
+  }
+  if (button.hasAttribute('data-refresh-models')) {
+    await refreshModelLists();
     return;
   }
   if (button.dataset.drop) {
