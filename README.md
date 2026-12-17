@@ -100,6 +100,9 @@ create it with `mkdir -p data && chown -R 10001:10001 data` as root on a fresh c
 when the container is removed, and `docker compose down` removes the container and leaves `./data` where it was.
 `docker compose up -d` starts it once that directory is writable and `docker compose up -d --build` rebuilds it
 after a change to the source or the `Dockerfile`.
+The `setup.sh` script beside it does a full rebuild in one step: the image is built without cache, the
+container is stopped, the replaced image is removed once the build has succeeded, and a new container is
+started on the new image; a build that fails leaves the running container and its image alone.
 
 The container the `docker run` above made has the same name, so it is stopped and removed before Compose starts;
 its database is in the `dreamgate-data` volume, not in `./data`, so the two paths keep separate databases. To
