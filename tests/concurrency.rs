@@ -1361,10 +1361,12 @@ async fn a_key_cap_counts_the_input_of_requests_still_running() {
     }
 }
 
-// The same for an account's daily limit, which a key cannot be used to work around.
+// An account's daily limit counts output only, which is not known while a request runs, so requests still in
+// flight are held against no limit but the key's: ten sent together against a limit of one are all admitted,
+// and the next one is refused once their rows are written.
 #[tokio::test]
-async fn an_account_daily_limit_counts_the_input_of_requests_still_running() {
-    let mock = Mock::new(200, 0);
+async fn an_account_daily_limit_counts_recorded_output_not_requests_still_running() {
+    let mock = Mock::new(500, 0);
     let st = test_state(test_limits(64, 64), 8).await;
     let base_url = mock_upstream(&mock).await;
     seed(&st, "ada", &base_url, "dreamgate_test", None).await;
@@ -1374,23 +1376,33 @@ async fn an_account_daily_limit_counts_the_input_of_requests_still_running() {
         .unwrap();
     let router = build_router(st.clone());
 
-    // Markers from one, because the mock reports the marker as its usage, and a row of nothing would leave
-    // the cap unreached for a check that runs after it.
+    // Markers from one, because the mock reports the marker as its usage, so every row carries output. The
+    // delay is long enough that every admission happens before the first row is written.
     let responses =
         join_all((1..=10).map(|n| gateway_call(&router, "dreamgate_test", n, false))).await;
-    let answers = answers(responses).await;
+    let received = answers(responses).await;
+    // No output is known while the requests run and no input is held against an output-only limit, so all
+    // ten are admitted.
     assert_eq!(
-        answers.iter().filter(|(s, _)| *s == StatusCode::OK).count(),
-        1
+        received
+            .iter()
+            .filter(|(s, _)| *s == StatusCode::OK)
+            .count(),
+        10
     );
-    let estimated = answers.iter().filter(|(_, body)| {
-        body["error"]["message"]
-            .as_str()
-            .is_some_and(|m| m.contains("counting an estimated"))
-    });
-    assert!(
-        estimated.count() > 0,
-        "no refusal said that it counted the estimate of a request still running: {answers:?}"
+
+    // Once the rows are written their output has passed the limit, and the next request is refused.
+    wait_for_rows(&st.pool, 10).await;
+    let (status, body) = answers(vec![
+        gateway_call(&router, "dreamgate_test", 11, false).await,
+    ])
+    .await
+    .pop()
+    .unwrap();
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        body["error"]["message"],
+        "account 'ada' has used its daily token limit of 1 output tokens"
     );
 }
 
