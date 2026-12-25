@@ -2,18 +2,19 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-// The requests a key and an account have that the usage rows cannot show yet, held against their limits. The
-// limits are counted in the rows, but a row is written when a request ends, so requests sent at the same
-// moment all read the same rows and all passed: twenty at once on a key limited to two a minute were twenty
-// admitted. A request is therefore checked and held here in one step, under one lock, against what the rows
-// said plus what they could not say: the requests still running, those whose row was written after the rows
-// were read, and those that reached a connection and ended without a row. Which rows a reading saw is known
-// by id: each limit is read together with the highest row id at that moment, in one statement, and a row's id
-// is given in the order rows are written, so a request whose row has a higher id was not in that reading.
-// Each counts once for the per-minute limit, and with its estimated input for the token caps; its output is
-// not known until it has been generated, so it cannot be held in advance. Ids are reused when the newest rows
-// go with a deleted account, so a request recorded under such an id while a check is reading would be taken
-// as counted; that takes an account deleted in the middle of one check, and is not guarded against.
+// The requests a key has that the usage rows cannot show yet, held against its limits. The limits are counted
+// in the rows, but a row is written when a request ends, so requests sent at the same moment all read the same
+// rows and all passed: twenty at once on a key limited to two a minute were twenty admitted. A request is
+// therefore checked and held here in one step, under one lock, against what the rows said plus what they could
+// not say: the requests still running, those whose row was written after the rows were read, and those that
+// reached a connection and ended without a row. Which rows a reading saw is known by id: each limit is read
+// together with the highest row id at that moment, in one statement, and a row's id is given in the order rows
+// are written, so a request whose row has a higher id was not in that reading. Each counts once for the
+// per-minute limit, and with its estimated input for the key's token caps; its output is not known until it has
+// been generated, so it cannot be held in advance, and an account's daily limit, which counts output only,
+// holds nothing while a request runs. Ids are reused when the newest rows go with a deleted account, so a request
+// recorded under such an id while a check is reading would be taken as counted; that takes an account deleted in
+// the middle of one check, and is not guarded against.
 //
 // It lives in the process, like the slots of `limits`, and a restart empties it. The rows are what the limits
 // are counted from, so a restart forgets only what it ended anyway, and a limit set while requests are running
@@ -27,10 +28,9 @@ pub struct Reservations {
 #[derive(Default)]
 struct Inner {
     next: u64,
-    // Every request held against a key, for its per-minute limit and its cap, and against an account, for its
-    // daily limit.
+    // Every request held against a key, for its per-minute limit and its caps. An account's daily limit counts
+    // output only, which is not known while a request runs, so no request is held against it.
     keys: HashMap<i64, HashMap<u64, Held>>,
-    accounts: HashMap<i64, HashMap<u64, Held>>,
 }
 
 struct Held {
@@ -61,7 +61,6 @@ const MINUTE: Duration = Duration::from_secs(60);
 // used and the highest row id that reading saw, and when the first of the readings was taken.
 pub struct Ask {
     pub key_id: i64,
-    pub user_id: i64,
     pub prompt_tokens: i64,
     pub read_at: Instant,
     pub rpm: Option<Reading>,
@@ -94,7 +93,7 @@ impl Window {
 
 // What was left of a limit when the request was admitted, before it: of the token limit with the least left,
 // and of the requests in the minute. Requests still running count by their estimated input, as they do for the
-// limits themselves.
+// key's limits; the account's daily limit counts output only, which is not known while a request runs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Left {
     pub tokens: Option<(Window, i64, i64)>,
@@ -109,14 +108,15 @@ pub struct Reading {
 }
 
 // Why a request was not admitted, with what the answer has to say. `in_flight` is the estimated input of
-// requests the rows did not show that counted toward the cap, which the answer names as an estimate.
+// requests the rows did not show that counted toward the cap, which the answer names as an estimate. The
+// account's daily limit counts output only and holds nothing in flight, so its refusal carries no estimate.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Refusal {
     RateLimit { limit: i64 },
     KeyCap { cap: i64, in_flight: i64 },
     KeyDayCap { cap: i64, in_flight: i64 },
     KeyMonthCap { cap: i64, in_flight: i64 },
-    DayCap { cap: i64, in_flight: i64 },
+    DayCap { cap: i64 },
     // The rows were read too long ago for what they missed to still be known.
     Stale,
 }
@@ -162,11 +162,9 @@ impl Reservations {
             (ask.key_cap, Window::Key, key),
             (ask.key_day_cap, Window::KeyDay, key),
             (ask.key_month_cap, Window::KeyMonth, key),
-            (
-                ask.day_cap,
-                Window::AccountDay,
-                inner.accounts.get(&ask.user_id),
-            ),
+            // No requests are held against an account's daily limit, so there is nothing to add to what the
+            // rows said.
+            (ask.day_cap, Window::AccountDay, None),
         ];
         for (cap, window, held) in caps {
             let Some(cap) = cap else { continue };
@@ -178,7 +176,7 @@ impl Reservations {
                     Window::Key => Refusal::KeyCap { cap, in_flight },
                     Window::KeyDay => Refusal::KeyDayCap { cap, in_flight },
                     Window::KeyMonth => Refusal::KeyMonthCap { cap, in_flight },
-                    Window::AccountDay => Refusal::DayCap { cap, in_flight },
+                    Window::AccountDay => Refusal::DayCap { cap },
                 });
             }
             let remaining = cap.limit - used;
@@ -199,20 +197,10 @@ impl Reservations {
                 },
             );
         }
-        if ask.day_cap.is_some() {
-            inner.accounts.entry(ask.user_id).or_default().insert(
-                id,
-                Held {
-                    tokens: prompt,
-                    stage: Stage::Running,
-                },
-            );
-        }
         Ok(Reservation {
             reservations: Some(self.clone()),
             id,
             key_id: ask.key_id,
-            user_id: ask.user_id,
             per_minute: ask.rpm.is_some(),
             sent: false,
             settled: false,
@@ -223,16 +211,14 @@ impl Reservations {
 
 impl Inner {
     fn prune(&mut self, now: Instant) {
-        for map in [&mut self.keys, &mut self.accounts] {
-            map.retain(|_, held| {
-                held.retain(|_, h| match h.stage {
-                    Stage::Running => true,
-                    Stage::Recorded { at, .. } => now.duration_since(at) < RECORDED_KEPT,
-                    Stage::Unrecorded(at) => now.duration_since(at) < MINUTE,
-                });
-                !held.is_empty()
+        self.keys.retain(|_, held| {
+            held.retain(|_, h| match h.stage {
+                Stage::Running => true,
+                Stage::Recorded { at, .. } => now.duration_since(at) < RECORDED_KEPT,
+                Stage::Unrecorded(at) => now.duration_since(at) < MINUTE,
             });
-        }
+            !held.is_empty()
+        });
     }
 }
 
@@ -267,7 +253,6 @@ pub struct Reservation {
     reservations: Option<Arc<Reservations>>,
     id: u64,
     key_id: i64,
-    user_id: i64,
     // Whether the key has a per-minute limit, the only one a request that ends without a row still counts for.
     per_minute: bool,
     sent: bool,
@@ -281,7 +266,6 @@ impl Reservation {
             reservations: None,
             id: 0,
             key_id: 0,
-            user_id: 0,
             per_minute: false,
             sent: false,
             settled: true,
@@ -315,14 +299,10 @@ impl Reservation {
             at: Instant::now(),
         };
         let mut inner = reservations.inner.lock().expect("reservations");
-        let Inner { keys, accounts, .. } = &mut *inner;
-        for held in [keys.get_mut(&self.key_id), accounts.get_mut(&self.user_id)]
-            .into_iter()
-            .flatten()
+        if let Some(held) = inner.keys.get_mut(&self.key_id)
+            && let Some(h) = held.get_mut(&self.id)
         {
-            if let Some(h) = held.get_mut(&self.id) {
-                h.stage = stage;
-            }
+            h.stage = stage;
         }
     }
 }
@@ -348,9 +328,6 @@ impl Drop for Reservation {
                 held.remove(&self.id);
             }
         }
-        if let Some(held) = inner.accounts.get_mut(&self.user_id) {
-            held.remove(&self.id);
-        }
     }
 }
 
@@ -365,7 +342,6 @@ mod tests {
     fn ask(rpm: Option<Reading>, key_cap: Option<Reading>) -> Ask {
         Ask {
             key_id: 1,
-            user_id: 1,
             prompt_tokens: 5,
             read_at: Instant::now(),
             rpm,
@@ -491,6 +467,31 @@ mod tests {
         let reservations = Arc::new(Reservations::default());
         let held = reservations.reserve(ask(None, None)).unwrap();
         assert!(reservations.inner.lock().unwrap().keys.is_empty());
+        drop(held);
+    }
+
+    // An account's daily limit counts output only, which is not known while a request runs, so a request in
+    // flight is held against no limit but the key's: what the rows already said is all the limit counts.
+    #[test]
+    fn an_accounts_daily_limit_counts_only_what_the_rows_said() {
+        let reservations = Arc::new(Reservations::default());
+        let day = |used| Ask {
+            day_cap: reading(10, used, 0),
+            ..ask(None, None)
+        };
+        // A request admitted against the limit holds nothing: the key has no limits and the account's holds no
+        // one while it runs.
+        let held = reservations.reserve(day(0)).unwrap();
+        assert!(reservations.inner.lock().unwrap().keys.is_empty());
+        // What the rows said decides, and what is left is told.
+        assert_eq!(
+            reservations.reserve(day(10)).err(),
+            Some(Refusal::DayCap { cap: 10 })
+        );
+        assert_eq!(
+            reservations.reserve(day(3)).unwrap().left().tokens,
+            Some((Window::AccountDay, 10, 7))
+        );
         drop(held);
     }
 }

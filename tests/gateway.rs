@@ -2243,8 +2243,8 @@ async fn the_key_account_and_model_figures_carry_the_input_and_the_output_apart(
     assert_eq!(ada["prompt_tokens"], 22);
     assert_eq!(ada["completion_tokens"], 14);
     assert_eq!(
-        ada["used_today"], 36,
-        "the day figure is the input and the output together, as the daily limit counts it"
+        ada["used_today"], 14,
+        "the day figure is the output only, as the daily limit counts it"
     );
     let ben = account("ben");
     assert_eq!(ben["prompt_tokens"], 11);
@@ -2407,21 +2407,23 @@ async fn account_daily_limit_blocks_the_next_request() {
     .await;
     let usage = recorded_usage(&st.pool).await;
     assert_eq!(usage[0]["total_tokens"], 18);
+    assert_eq!(usage[0]["completion_tokens"], 7);
 
     let me = get_json(&router, "/api/me", &admin).await;
-    // The limit has to sit below what the first call already used, otherwise the account is still under it.
+    // The limit has to be no more than what the first call already used in output, otherwise the account is
+    // still under it.
     let (status, body) = send_json(
         &router,
         http::Method::PATCH,
         &format!("/api/users/{}", me["id"]),
         &admin,
-        json!({ "daily_token_cap": 15 }),
+        json!({ "daily_token_cap": 7 }),
     )
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["changed"], json!(["daily_token_cap"]));
 
-    // 18 tokens are already counted for today, so the next request is refused.
+    // 7 output tokens are already counted for today, so the next request is refused.
     let response = gateway_call(
         &router,
         &key,
@@ -2431,7 +2433,62 @@ async fn account_daily_limit_blocks_the_next_request() {
     assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(
         json_body(response).await["error"]["message"],
-        "account 'ada' has used its daily token limit of 15 input and output tokens"
+        "account 'ada' has used its daily token limit of 7 output tokens"
+    );
+}
+
+#[tokio::test]
+async fn an_account_daily_limit_reports_its_left_output_in_the_headers() {
+    let st = test_state().await;
+    let router = build_router(st.clone());
+    let base_url = mock_upstream().await;
+    let admin = register(&router, "ada").await;
+    post_json(
+        &router,
+        "/api/connections",
+        &admin,
+        json!({ "name": "test", "base_url": base_url, "default_model": "reports-usage" }),
+    )
+    .await;
+
+    // The key has no cap of its own, so only the account limit can be reported.
+    let (_, created) = post_json(&router, "/api/keys", &admin, json!({ "name": "uncapped" })).await;
+    let key = created["key"].as_str().unwrap().to_string();
+    gateway_call(
+        &router,
+        &key,
+        json!({ "messages": [{ "role": "user", "content": "hi" }] }),
+    )
+    .await;
+
+    let me = get_json(&router, "/api/me", &admin).await;
+    let (status, _) = send_json(
+        &router,
+        http::Method::PATCH,
+        &format!("/api/users/{}", me["id"]),
+        &admin,
+        json!({ "daily_token_cap": 8 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // The first call recorded 7 output tokens, so one is left of the 8: the headers name the account-day
+    // window and say that what is left is output.
+    let response = gateway_call(
+        &router,
+        &key,
+        json!({ "messages": [{ "role": "user", "content": "hi" }] }),
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let headers = response.headers();
+    let header = |name: &str| headers[name].to_str().unwrap().to_string();
+    assert_eq!(header("x-dreamgate-tokens-window"), "account-day");
+    assert_eq!(header("x-dreamgate-tokens-limit"), "8");
+    assert_eq!(header("x-dreamgate-tokens-remaining"), "1");
+    assert_eq!(
+        header("x-dreamgate-budget-warning"),
+        "1 output tokens of the account's daily token limit of 8 were left before this request"
     );
 }
 
@@ -2484,7 +2541,10 @@ async fn account_daily_limit_counts_only_the_current_day() {
     assert_eq!(response.status(), StatusCode::OK);
 
     let summary = get_json(&router, "/api/stats/summary", &admin).await;
-    assert_eq!(summary["users"][0]["used_today"], 18);
+    assert_eq!(
+        summary["users"][0]["used_today"], 7,
+        "the day figure counts output only"
+    );
     assert_eq!(summary["users"][0]["tokens"], 36);
 }
 

@@ -219,10 +219,11 @@ was taken by an older version.
    cannot be cleared. A limit given as a number has to be at least 1, as when the key is made, and an empty
    model is no pin at all. A pinned model is the one chat and completions are sent with; an embedding keeps
    the model its client names, so a pin does not limit which embedding model a key can ask for. An admin can
-   set a token limit for any account from the Accounts view; that limit counts the tokens used in the
-   current day — the input and the generated text together, as they are recorded in the usage row — and
-   resets at 00:00 UTC, and it applies on top of a key's own cap, so a key cannot be used to work around it.
-   Clearing the value clears the limit. A key's own cap is the same sum over the life of the key. A key can
+   set a token limit for any account from the Accounts view; that limit counts the output tokens the account
+   used in the current day, as recorded in the usage row, and resets at 00:00 UTC; it applies on top of a
+   key's own cap, so a key cannot be used to work around it. Clearing the value clears the limit. A limit
+   already stored keeps its number and counts output only. A key's own cap sums the input and the output
+   together over the life of the key. A key can
    also have a daily and a monthly token limit (`daily_token_cap`, `monthly_token_cap`), the same sum over
    the current day and the current calendar month in UTC, from 00:00 on the first; a row from before either
    began counts toward neither, and a key that reaches one is answered 429 `token_cap` with a message that
@@ -234,7 +235,8 @@ was taken by an older version.
    `x-dreamgate-requests-remaining` for the requests in the minute, and `x-dreamgate-tokens-limit`,
    `x-dreamgate-tokens-remaining` and `x-dreamgate-tokens-window` (`key`, `key-day`, `key-month` or
    `account-day`) for whichever token limit has the least left, the account's daily limit included. Requests
-   still running count by their estimated input, as they do for the limits. Once a fifth or less of that
+   still running count by their estimated input toward the key's limits; the account's daily limit counts
+   output only, which is not known until a request has finished. Once a fifth or less of that
    token limit is left, `x-dreamgate-budget-warning` says so in words. The warning names the limit by what
    it is, not by the key's name, so the header stays plain text. A request with no limit on its key or its
    account gets none of these, and neither does a request that is refused: it was never held, and its
@@ -251,10 +253,11 @@ was taken by an older version.
    that check would take as counted. The per-minute limit counts the rows of the last minute, as it always
    did, plus the requests still running, so twenty requests at once on a key limited to two a minute are two
    admitted and eighteen answered 429 `rate_limit`, and a request counts from the moment it is admitted until
-   a minute after its row. A restart empties what is held in the process, and the rows still count. A cap
-   counts what the rows have recorded plus the input of the requests still running, as the gateway estimated
-   it, because their output is not known until it has been generated; a refusal that counted such an estimate
-   says how much of what it counted it was ("…, counting an estimated N input tokens of requests still in
+   a minute after its row. A restart empties what is held in the process, and the rows still count. A key's
+   cap counts what the rows have recorded plus the input of the requests still running, as the gateway
+   estimated it, because their output is not known until it has been generated; the account's daily limit
+   holds nothing in flight, for the same reason. A refusal that counted such an estimate says how much of
+   what it counted it was ("…, counting an estimated N input tokens of requests still in
    flight"). A limit the rows alone have reached is refused at once, with the reads after it skipped. A
    request turned away before it reaches a connection, at a full connection or a full gateway, is never
    recorded, so it gives back its hold. A request that reached a connection and has no row — a single answer
@@ -713,7 +716,7 @@ URL hash (`#/overview`, `#/activity`, `#/keys`, `#/connections`, `#/connect`, `#
   model list; the answer streams in as it arrives and the conversation stays in this page. A
   model that sends reasoning gets it as a separate section above the answer.
 - **Accounts** — per-account totals split into input and output tokens, beside what the account used
-  today, which is the two together because that is what the daily limit counts, and everything an admin
+  today in output tokens, which is what the daily limit counts, and everything an admin
   can do to an account: the daily token limit, a new username, a new password, a new setup code, disable,
   delete, approve an account that is waiting. Each account says whether it has a password yet and until when
   a setup code given to it works. Admin-only. This is also where an admin opens or closes self-registration,
@@ -722,8 +725,9 @@ URL hash (`#/overview`, `#/activity`, `#/keys`, `#/connections`, `#/connect`, `#
 
 Every token figure on the page says which side of a request it counts: input tokens, what was sent in; output
 tokens, what the model generated; or the two together, where a figure is measured against a limit or a chart
-has always counted both. A key's token cap, its daily and monthly limits, and an account's daily limit say
-that they count both, and so does the message a request is refused with when it reaches any of them. The
+has always counted both. A key's token cap and its daily and monthly limits say that they count both, and so
+does the message a request is refused with when it reaches any of them; an account's daily limit counts the
+output alone, and its refusal message says so. The
 tables and the live traffic feed show the two sides as separate columns rather than one sum, and `/api/keys`,
 `/api/keys/others` and the per-account and per-model rows of `/api/stats/summary` carry `prompt_tokens` and
 `completion_tokens` beside the total they already had. A key in `/api/keys` and `/api/keys/others` also
@@ -1031,14 +1035,17 @@ next batch, a connection admitted by the capability it states rather than by the
 answering 503 when it is full, a stream holding its slot until it ends, and a client that leaves mid-stream.
 The key and account limits are tested at once in the same way: twenty requests sent together on a key limited
 to two a minute admit two and refuse eighteen, and after a restart a row from the minute before leaves room for
-one; a key cap and an account's daily limit of one token admit one of ten sent together because the first one's
-input is held while it runs; a request turned away at a full connection gives back its place in the minute, so
+one; a key cap of one token admits one of ten sent together because the first one's input is held while it
+runs, while an account's daily limit of one token counts recorded output only, so ten sent together are all
+admitted while they run and the next is refused once their rows are written; a request turned away at a full
+connection gives back its place in the minute, so
 the key can still send the one it has left, while one whose client left after it reached a connection keeps
 it, as does one whose row could not be written; thirty requests a millisecond apart on a key limited to thirty
 a minute are all admitted while the earlier ones are being recorded; and a disabled account at a limit is
 answered as disabled. Unit tests beside `src/reservations.rs` check the
 holds directly: a recorded request counted only by readings that did not reach its row, rows read too long ago
-not decided on, and a key with no limit holding nothing.
+not decided on, a key with no limit holding nothing, and an account's daily limit counting only what the rows
+said.
 The time bounds are tested the same way: a stream that runs past the request deadline without ever going quiet
 has to arrive whole, including its usage chunk, so the row is not an estimate; a single answer is still given its
 deadline; a stream that goes quiet for the stall window is closed, its row recorded as an estimate, and its slot
