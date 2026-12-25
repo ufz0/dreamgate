@@ -425,7 +425,8 @@ function countTotals(totals, event) {
     totals.cached_reported = num(totals.cached_reported) + 1;
   }
   totals.requests = num(totals.requests) + 1;
-  // The day figures are what a daily account limit is measured against.
+  // The today panel counts both sides and labels them as it does; the account's daily limit, in the Accounts
+  // view, is measured against the output alone.
   if (isToday(event.created_at)) {
     totals.today_tokens = num(totals.today_tokens) + event.total_tokens;
     totals.today_requests = num(totals.today_requests) + 1;
@@ -491,7 +492,7 @@ function subscribe() {
       account.requests = num(account.requests) + 1;
       account.prompt_tokens = num(account.prompt_tokens) + num(event.prompt_tokens);
       account.completion_tokens = num(account.completion_tokens) + num(event.completion_tokens);
-      if (isToday(event.created_at)) account.used_today = num(account.used_today) + event.total_tokens;
+      if (isToday(event.created_at)) account.used_today = num(account.used_today) + event.completion_tokens;
     }
     // The charts are per account, so an event from another account does not move them.
     if (event.user_id === state.me.id) addEvent(event);
@@ -2013,7 +2014,7 @@ async function setLimit(user, raw) {
   await changeAccount(
     user,
     { daily_token_cap: value },
-    `Set the daily limit for ${user.username} to ${value ? `${nf.format(value)} input and output tokens` : 'none'}.`,
+    `Set the daily limit for ${user.username} to ${value ? `${nf.format(value)} output tokens` : 'none'}.`,
   );
 }
 

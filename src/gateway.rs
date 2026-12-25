@@ -236,13 +236,12 @@ async fn enforce_limits(
                     in_flight_note(in_flight)
                 ),
             ),
-            Refusal::DayCap { cap, in_flight } => error(
+            Refusal::DayCap { cap } => error(
                 StatusCode::TOO_MANY_REQUESTS,
                 "token_cap",
                 format!(
-                    "account '{}' has used its daily token limit of {cap} input and output tokens{}",
+                    "account '{}' has used its daily token limit of {cap} output tokens",
                     account.get::<String, _>("username"),
-                    in_flight_note(in_flight)
                 ),
             ),
             // As with a limit that could not be read: a limit not known to be unreached is not one that was
@@ -362,9 +361,11 @@ async fn enforce_limits(
             (day, month)
         }
     };
+    // The account's daily limit counts output only, so it sums the completion tokens; no request is held
+    // against it while it runs, because its output is not known until it has finished.
     let day_cap = match account.get::<Option<i64>, _>("daily_token_cap") {
         Some(cap) => match sqlx::query(
-            "SELECT COALESCE(SUM(total_tokens), 0) AS used, \
+            "SELECT COALESCE(SUM(completion_tokens), 0) AS used, \
              (SELECT COALESCE(MAX(id), 0) FROM usage) AS seen FROM usage \
              WHERE user_id = ? AND strftime('%Y-%m-%d', created_at) = date('now')",
         )
@@ -380,14 +381,10 @@ async fn enforce_limits(
     if let Some(cap) = day_cap
         && cap.used >= cap.limit
     {
-        return Err(refuse(Refusal::DayCap {
-            cap: cap.limit,
-            in_flight: 0,
-        }));
+        return Err(refuse(Refusal::DayCap { cap: cap.limit }));
     }
     let ask = Ask {
         key_id: key.id,
-        user_id: key.user_id,
         prompt_tokens,
         read_at,
         rpm,
@@ -401,9 +398,10 @@ async fn enforce_limits(
 
 // What was left of the limits when the request was admitted, before it, so a client can slow down before it is
 // refused rather than after. The token figure is the limit with the least left, named by its window; requests
-// still running count by their estimated input, as they do for the limit itself. A warning is added once a
-// fifth or less of a token limit is left. The names are the gateway's own: the `x-ratelimit-*` an OpenAI client
-// may read mean a window of a minute, and these windows are a day, a month, or a key's whole life.
+// still running count by their estimated input toward the key's limits, while the account's daily limit counts
+// output only, which is not known until a request has finished. A warning is added once a fifth or less of a
+// token limit is left. The names are the gateway's own: the `x-ratelimit-*` an OpenAI client may read mean a
+// window of a minute, and these windows are a day, a month, or a key's whole life.
 const WARN_BELOW_PERCENT: i64 = 20;
 
 fn left_headers(response: &mut Response, left: Left) {
@@ -429,8 +427,13 @@ fn left_headers(response: &mut Response, left: Left) {
                 Window::KeyDay => "the key's daily token limit",
                 Window::KeyMonth => "the key's monthly token limit",
             };
+            // The account's daily limit counts output only; every limit on a key counts both sides.
+            let side = match window {
+                Window::AccountDay => "output",
+                _ => "input and output",
+            };
             let warning = format!(
-                "{} input and output tokens of {whose} of {limit} were left before this request",
+                "{} {side} tokens of {whose} of {limit} were left before this request",
                 remaining.max(0)
             );
             if let Ok(value) = HeaderValue::from_str(&warning) {
