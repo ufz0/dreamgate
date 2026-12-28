@@ -93,6 +93,15 @@ pub const SCHEMA: &[&str] = &[
         key TEXT PRIMARY KEY,
         value TEXT NOT NULL
     )",
+    // What an admin set by hand about a model, ahead of what its engine says. Null is a value nobody set, so the
+    // detected one applies. The reasoning levels are a JSON array of words. It is made on start like every other
+    // table, so a database written before it gains it empty and its models read as they are detected.
+    "CREATE TABLE IF NOT EXISTS model_overrides (
+        model TEXT PRIMARY KEY,
+        context_length INTEGER,
+        max_completion_tokens INTEGER,
+        supported_efforts TEXT
+    )",
 ];
 
 // The indexes are made at the end of the migration rather than with the tables: a table that is

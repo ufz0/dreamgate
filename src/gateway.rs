@@ -1,5 +1,6 @@
+use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use axum::body::{Body, Bytes};
 use axum::extract::State as AxumState;
@@ -10,9 +11,10 @@ use serde_json::{Value, json};
 use sqlx::Row;
 use sqlx::sqlite::SqliteRow;
 
-use crate::api::{error, logged};
+use crate::api::{error, logged, server_error};
 use crate::dialect;
 use crate::limits::Admission;
+use crate::metadata::{self, Metadata};
 use crate::presence::{self, Active};
 use crate::registry::{self, Connection};
 use crate::reservations::{Ask, Left, Reading, Refusal, Reservation, Window};
@@ -1101,40 +1103,24 @@ async fn read_answer(st: &State, upstream: reqwest::Response) -> Read {
     }
 }
 
-async fn admitted_request(
-    st: State,
-    body: Value,
+// An upstream's answer is passed on as it is, a 404 for a model it does not have included, so the order is
+// what decides whether a request for a model reaches one that serves it. A connection whose last list does
+// not name the model it would be sent is tried after the others rather than left out, because a list is
+// only read every 30 seconds and some servers answer to any name. That is only done when another connection
+// would be sent the same model and its list names it: with nothing known for the model, moving one back would
+// only hand the request to a connection known no better, whose 404 would then end it, and a connection whose
+// own default it lists says nothing about a model it is not sent. The key's own connection is never moved,
+// because binding a key is how a client is sent to the connection that serves it. The sort is stable, so the
+// order within each part is the one `registry::candidates` gave, a connection marked down after the others;
+// one marked down whose list names the model goes ahead of one that is up and does not.
+//
+// The model list reads this order as well, to describe the model a request would really be sent.
+fn order_by_model<'a>(
     endpoint: Endpoint,
-    admitted: Admitted,
-) -> Response {
-    let Admitted {
-        key,
-        started,
-        prompt_tokens,
-        present,
-        mut reservation,
-        session,
-    } = admitted;
-    let mut candidates = registry::candidates(&st, key.connection_id).await;
-    if candidates.is_empty() {
-        return error(
-            StatusCode::BAD_GATEWAY,
-            "no_upstream",
-            "no enabled connection is available for this key",
-        );
-    }
-    let wants_stream = endpoint.wants_stream(&body);
-    let requested = body.get("model").and_then(Value::as_str);
-    // An upstream's answer is passed on as it is, a 404 for a model it does not have included, so the order is
-    // what decides whether a request for a model reaches one that serves it. A connection whose last list does
-    // not name the model it would be sent is tried after the others rather than left out, because a list is
-    // only read every 30 seconds and some servers answer to any name. That is only done when another connection
-    // would be sent the same model and its list names it: with nothing known for the model, moving one back would
-    // only hand the request to a connection known no better, whose 404 would then end it, and a connection whose
-    // own default it lists says nothing about a model it is not sent. The key's own connection is never moved,
-    // because binding a key is how a client is sent to the connection that serves it. The sort is stable, so the
-    // order within each part is the one `registry::candidates` gave, a connection marked down after the others;
-    // one marked down whose list names the model goes ahead of one that is up and does not.
+    key: &KeyInfo,
+    candidates: &'a [Connection],
+    requested: Option<&str>,
+) -> Vec<&'a Connection> {
     let sent: Vec<Option<String>> = candidates
         .iter()
         .map(|conn| resolve_model(endpoint, key.model.as_deref(), conn, requested))
@@ -1157,7 +1143,36 @@ async fn admitted_request(
         })
         .map(|(conn, _)| conn.id)
         .collect();
-    candidates.sort_by_key(|conn| moved.contains(&conn.id));
+    let mut ordered: Vec<&Connection> = candidates.iter().collect();
+    ordered.sort_by_key(|conn| moved.contains(&conn.id));
+    ordered
+}
+
+async fn admitted_request(
+    st: State,
+    body: Value,
+    endpoint: Endpoint,
+    admitted: Admitted,
+) -> Response {
+    let Admitted {
+        key,
+        started,
+        prompt_tokens,
+        present,
+        mut reservation,
+        session,
+    } = admitted;
+    let candidates = registry::candidates(&st, key.connection_id).await;
+    if candidates.is_empty() {
+        return error(
+            StatusCode::BAD_GATEWAY,
+            "no_upstream",
+            "no enabled connection is available for this key",
+        );
+    }
+    let wants_stream = endpoint.wants_stream(&body);
+    let requested = body.get("model").and_then(Value::as_str);
+    let candidates = order_by_model(endpoint, &key, &candidates, requested);
     // The request is admitted as a whole, before anything is asked of a connection, and the slots are held for
     // as long as it runs. Nothing is queued here: a connection that is full is skipped, so one slow
     // connection cannot hold unrelated requests behind it. Admitting once, at the start, is also what keeps a
@@ -1198,7 +1213,7 @@ async fn admitted_request(
 
     // The connections come in the order they are tried: the key's own first, then priority, with the ones
     // marked down after the rest (`registry::candidates`). Each is tried once.
-    'connections: for conn in &candidates {
+    'connections: for conn in candidates {
         let Ok(slot) = st
             .limits
             .for_connection(conn.id, conn.max_concurrent)
@@ -1465,7 +1480,15 @@ async fn admitted_request(
 // (`registry::candidates`). What is written is what that connection's list said: the id and the time the
 // model was made, when it gave one, and the connection as its owner in place of the upstream's, which differs
 // between upstreams for the same model.
-fn merged_models(candidates: &[registry::Connection]) -> Response {
+//
+// Beside it stands what is known of the model a chat request for the id would be sent, which is not always the id
+// itself: a model the key pins, or a connection's default, is sent in place of the one a client names, so the id is
+// then another name for that model and carries its context window rather than its own.
+fn merged_models(
+    key: &KeyInfo,
+    candidates: &[Connection],
+    overrides: &HashMap<String, Metadata>,
+) -> Response {
     let mut seen = std::collections::HashSet::new();
     let mut data = Vec::new();
     for conn in candidates.iter().filter(|conn| !conn.down()) {
@@ -1475,12 +1498,23 @@ fn merged_models(candidates: &[registry::Connection]) -> Response {
                 if let Some(created) = model.created {
                     entry["created"] = json!(created);
                 }
+                let first = order_by_model(Endpoint::Chat, key, candidates, Some(&model.id))
+                    .first()
+                    .copied();
+                let sent = first.and_then(|first| {
+                    resolve_model(Endpoint::Chat, key.model.as_deref(), first, Some(&model.id))
+                });
+                metadata::of(first, sent.as_deref().unwrap_or(&model.id), overrides)
+                    .describe(&mut entry);
                 data.push(entry);
             }
         }
     }
     Json(json!({ "object": "list", "data": data })).into_response()
 }
+
+// Under the five seconds an OpenCode client's discovery waits for the list, so it reads why there is none.
+const MODEL_LIST_TIMEOUT: Duration = Duration::from_secs(4);
 
 pub async fn list_models(AxumState(st): AxumState<State>, headers: HeaderMap) -> Response {
     if st.shutdown.phase() != Phase::Running {
@@ -1519,18 +1553,21 @@ pub async fn list_models(AxumState(st): AxumState<State>, headers: HeaderMap) ->
         );
     };
     if candidates.iter().any(|conn| conn.models.is_some()) {
-        return merged_models(&candidates);
+        return match metadata::overrides(&st).await {
+            Ok(overrides) => merged_models(&key, &candidates, &overrides),
+            Err(err) => server_error(err),
+        };
     }
     // No list has been read yet, before the first round of checks or from upstreams whose list is not in the
     // OpenAI shape, so the first connection is asked for its own.
-    // The model list is a single answer, not a stream, so the same deadline covers it as covers any single
-    // answer, as the client's total deadline did before this change.
+    // Its answer is passed on as it came. A client waits for the list before it can offer a model at all, so an
+    // engine that does not answer is given up on well before the deadline of a request that generates.
     let result = registry::authorized(
         st.http.get(registry::endpoint(&conn.base_url, "models")),
         &conn,
         registry::client_session(&headers).as_ref(),
     )
-    .timeout(st.limits.request_timeout())
+    .timeout(st.limits.request_timeout().min(MODEL_LIST_TIMEOUT))
     .send()
     .await;
     match result {
