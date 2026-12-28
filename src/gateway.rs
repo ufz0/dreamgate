@@ -814,6 +814,10 @@ fn stream_body(
                     break;
                 }
                 next = tokio::time::timeout(stall, incoming.next()) => next,
+                // The client left while the engine is quiet, as it is while it reads a long prompt. Without this
+                // it would only be noticed at the next chunk, and the engine kept at work until then. Read last,
+                // so a chunk that is already here, which can be the one with the usage, still counts.
+                _ = tx.closed() => break,
             };
             let chunk = match next {
                 Ok(Some(chunk)) => chunk,
