@@ -28,8 +28,9 @@ empty for the rows written before it, the setup code columns (`setup_code_hash`,
 keys and left empty, so a key written before it does not expire, the `daily_token_cap` and
 `monthly_token_cap` columns are added to keys and left empty, so a key written before them has
 neither limit, a `kind` column is added to connections with `openai` as its value, so a connection
-made before it is sent what it was sent before, and existing accounts keep their limits and are
-enabled by default. A connection row with no `max_concurrent` keeps its meaning: it never stated a
+made before it is sent what it was sent before, the `model_overrides` table is added empty, so every
+model is described by what its engine says until an admin sets something, and existing accounts keep
+their limits and are enabled by default. A connection row with no `max_concurrent` keeps its meaning: it never stated a
 capability, so the default applies to it, which is not the same as a capability of one. An account
 with no setup code keeps its meaning too where it has a password, which it signs in with as before;
 one made by an admin before setup codes that never got a password can no longer be claimed by
@@ -392,9 +393,76 @@ after the first of them that is, so a provider going down takes its own models o
 and when every connection is marked down the list is empty. What is left out is only what is offered — a
 request for a model the list leaves out still reaches a connection marked down, which is tried after the ones
 that are not. When no connection's list has been read yet, the list is asked of the first connection in the
-order, without falling over to the next; a list read only by a connection marked down counts as one that has
-been read, so the answer is then the empty list rather than a list asked of a connection whose own was never
-read.
+order, without falling over to the next, and passed on as it came; that connection is given 4 seconds, or the
+request deadline when it is shorter, because a client waits for the list before it can offer a model. A list read
+only by a connection marked down counts as one that has been read, so the answer is then the empty list rather
+than a list asked of a connection whose own was never read.
+
+A model in the merged list also says what is known about it, in the fields OpenRouter uses, which is where a
+client such as OpenCode reads them:
+
+```json
+{
+  "id": "qwen",
+  "object": "model",
+  "owned_by": "llama",
+  "context_length": 65536,
+  "top_provider": { "max_completion_tokens": 32768 },
+  "reasoning": { "supported_efforts": ["low", "medium", "high"] }
+}
+```
+
+`context_length` is what one request may hold, input and output together, so for an engine that splits its
+context over slots it is the share of one slot. Each value is read from what the engine says, in the same check
+that reads the list, every 30 seconds:
+
+- From the model's own entry in the engine's list: the context window from `context_length`, else `meta.n_ctx`
+  (llama.cpp, where it is one slot's), else `max_model_len` (vLLM); the output limit from
+  `top_provider.max_completion_tokens`, else `limit.output`; the levels from `reasoning.supported_efforts`.
+- From `/props` of a llama.cpp server that runs one model: the levels its chat template takes, and the context
+  window when the list had none. A llama.cpp router is not asked, because its `/props` describes no model and
+  asking about one could load it, so the levels of its models are unknown. llama.cpp states no output limit.
+- From `/health` of a Strata whose list has no context window for any model: `max_context`, which is one slot's, for the model
+  it says it is running.
+
+An admin can set any of the three by hand for a model, on the Connections page or with `PUT /api/models`
+(`model`, `context_length`, `max_completion_tokens`, `supported_efforts`; the three are set together, and one left
+out is no longer set). A value set by hand counts before the detected one, for that model on every connection. A
+value neither gives is left out rather than filled in with a default, and so is one an engine states as 0. The
+levels are `none`, `minimal`, `low`, `medium`, `high`, `xhigh` and `max`, the words a client knows.
+
+The values are the ones of the model a chat request for that id would be sent, on the connection it would be sent
+to first; when that connection does not list the model, another connection's values are not told in its place,
+because the request does not go there. A key that pins a model, or a connection with a default model, sends that
+one whatever the client names, so every id is then another name for it and is described as it. Which ids are
+listed does not depend on this.
+
+The list is answered from what the last check stored and waits for no engine. An engine that stops answering keeps
+the values it gave last, and they come back with its models when it is up again.
+
+For OpenCode with the `opencode-models-discovery` plugin, `modelInfoFormat` has to be `openrouter`:
+
+```json
+{
+  "plugins": ["opencode-models-discovery@2.6.0"],
+  "providers": {
+    "dreamgate": {
+      "name": "DreamGate",
+      "package": "@opencode/ai/providers/openai-compatible",
+      "settings": {
+        "baseURL": "http://127.0.0.1:8787/v1",
+        "apiKey": "dreamgate_<your key>",
+        "modelsDiscovery": { "enabled": true, "modelInfoFormat": "openrouter" }
+      }
+    }
+  }
+}
+```
+
+A level picked there arrives as `reasoning_effort` and is passed on unchanged, except to a `mistral` connection,
+whose schema has no such field. The plugin reads the output limit only beside a context window, and fills in 32000,
+or the context window when that is smaller, when there is none, which OpenCode then sends as the most the model may generate; set the value by hand
+where that is too low.
 
 A recorded row also carries what the engine said about the request itself, when it said anything:
 the part of the prompt served from its cache, and how long reading the prompt took against how long
@@ -668,6 +736,11 @@ URL hash (`#/overview`, `#/activity`, `#/keys`, `#/connections`, `#/connect`, `#
   names on hover, or "models unknown" when no list has been read. Below the connection table, **Models by
   connection** lists each model in the last readable list with the connection that listed it; a model listed by
   several connections has a row for each, and a connection whose list is unknown is not shown as an empty list.
+  Each row also has the model's context window, output limit and reasoning levels, "unknown" where nobody gave
+  one, and **Edit** sets them by hand: a value set there says so, with what the engine says beside it when it says
+  anything, and emptying a field goes back to the detected one. A model with values set that no connection lists
+  any more keeps a row, so they can be cleared. The page reads this from `GET /api/models`, which is admin-only
+  like the rest of the page.
   The round reads those lists every 30 seconds, and **Refresh model lists** asks for that read now instead of
   waiting for the next round, saying what each
   check read: how many models its list named, that the connection is down, or that it answered and no list
@@ -941,7 +1014,14 @@ model being the ones matched, a connection's default moving no other connection 
 breaks off leaving the last one, the model list merging the lists in the order a key reaches them with the dates
 a check read, a model only a connection marked down lists left out while one two connections list is kept and
 the list left empty when every connection is marked down, the model lists read again on demand with what each
-check read and an account that is not an admin refused, the activity history paged by row with each page
+check read and an account that is not an admin refused, a model's context window, output limit and reasoning
+levels read from a llama.cpp server, a llama.cpp router that is not asked to load a model, and a Strata with and
+without a context in its list, against mocks that answer in the shapes those engines' sources and a running Strata
+give, nothing made up where an engine states nothing or a 0, a value set by hand ahead of the detected one until it
+is cleared, only an admin setting one and a mistake in it refused, an id sent as a key's pin or a connection's
+default described as that model, the values following the list each key is given, an engine that stops answering
+keeping its values and not holding the list, a list asked of an engine that hangs given up on, the overrides added
+to a database written before them with its stored lists still read, the activity history paged by row with each page
 naming the next, narrowed by key, account, model, outcome and whole UTC days, a member's history being
 its own and another account's refused, a filter that cannot be read refused, the CSV export carrying
 every matching row across the pages it is read in with empty cells for what nothing reported, quoting
@@ -1051,7 +1131,8 @@ has to arrive whole, including its usage chunk, so the row is not an estimate; a
 deadline; a stream that goes quiet for the stall window is closed, its row recorded as an estimate, and its slot
 given back; a stream that goes quiet for less than the window and then continues is not closed, because the
 window bounds silence and restarts after each read; a connection that never answers at all is given up on within
-the window; and the model list, which is not a stream, is given up on by the same deadline. Each request carries its own marker and the mock answers with that marker, so the tests can
+the window; and the model list, which is not a stream, is given up on by the same deadline when that is under
+the 4 seconds it has. Each request carries its own marker and the mock answers with that marker, so the tests can
 tell which response and which usage row belong to which request and that no row is a mix of two, and the tests
 that check a limit assert that the rows are the requests that were admitted and no more. Where timing is asserted
 it is asserted as an ordering, or as a wall clock well under what the same requests would take one after another,

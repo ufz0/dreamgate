@@ -66,6 +66,9 @@ const state = {
   // read failed, so neither is shown as a connection that had no requests.
   connectionFigures: null,
   connectionFiguresError: null,
+  // What each listed model's engine says about it and what is set by hand, kept the same way.
+  modelMetadata: null,
+  modelMetadataError: null,
   // The Activity view's rows, read a page at a time with the filters that were applied, and the id to read the
   // page after them from.
   activity: freshActivity(),
@@ -290,7 +293,9 @@ function route() {
   // Models are connections' to add and to lose, so the list a Connect view showed before is read again when it
   // is opened, and stays on screen until the new one lands.
   if (state.view === 'connect' && connectedKey()) loadConnectModels(connectedKey());
-  if (state.view === 'connections') loadConnectionFigures().then(() => state.view === 'connections' && renderConnections());
+  if (state.view === 'connections') {
+    Promise.all([loadConnectionFigures(), loadModelMetadata()]).then(() => state.view === 'connections' && renderConnections());
+  }
   if (state.view === 'activity' && !state.activity.loaded && !state.activity.loading) {
     loadActivity(false)
       .then((landed) => landed && renderActivity())
@@ -325,6 +330,8 @@ async function load() {
   state.connections = (await api('/api/connections')).connections;
   state.connectionFigures = null;
   state.connectionFiguresError = null;
+  state.modelMetadata = null;
+  state.modelMetadataError = null;
   state.events = (await api('/api/stats/recent')).events;
   await loadOtherKeys();
   await refreshPresence();
@@ -346,6 +353,20 @@ async function loadConnectionFigures() {
     state.connectionFiguresError = String(err?.message || 'the figures could not be read');
     console.error(err);
   }
+}
+
+// What the engines said about each model and what is set by hand, read with the view for the same reason. The table is
+// drawn as soon as it is read, because its Edit buttons name a row of what was read last.
+async function loadModelMetadata() {
+  if (state.me?.role !== 'admin') return;
+  try {
+    state.modelMetadata = (await api('/api/models')).models;
+    state.modelMetadataError = null;
+  } catch (err) {
+    state.modelMetadataError = String(err?.message || 'the models could not be read');
+    console.error(err);
+  }
+  renderConnectionModels();
 }
 
 // Only an admin can read another account's keys, so a member never asks for them.
@@ -400,7 +421,7 @@ async function refresh(path) {
   if (path === 'connections') {
     state.connections = (await api('/api/connections')).connections;
     render(false);
-    await loadConnectionFigures();
+    await Promise.all([loadConnectionFigures(), loadModelMetadata()]);
   }
   if (path === 'stats') state.summary = await api('/api/stats/summary');
   render(false);
@@ -1102,28 +1123,83 @@ function renderConnections() {
 }
 
 function renderConnectionModels() {
-  const rows = [];
-  let listsRead = 0;
-  for (const connection of state.connections) {
-    if (!Array.isArray(connection.models)) continue;
-    listsRead += 1;
-    for (const model of connection.models) {
-      rows.push(`<tr><td>${esc(model)}</td><td>${esc(connection.name)}</td></tr>`);
-    }
-  }
+  const listsRead = state.connections.some((connection) => Array.isArray(connection.models));
   let message = '';
-  if (!rows.length) {
-    if (!state.connections.length) {
-      message = 'No connection yet. Add one above, then refresh its model list.';
-    } else if (!listsRead) {
-      message = 'No model lists have been read yet. Use Refresh model lists to read them.';
-    } else {
-      message = 'No models are listed by the connections whose lists have been read.';
-    }
+  if (state.modelMetadataError) {
+    message = `The models could not be read: ${esc(state.modelMetadataError)}`;
+  } else if (!state.modelMetadata) {
+    message = 'Reading…';
+  } else if (!state.connections.length) {
+    message = 'No connection yet. Add one above, then refresh its model list.';
+  } else if (!listsRead) {
+    message = 'No model lists have been read yet. Use Refresh model lists to read them.';
+  } else {
+    message = 'No models are listed by the connections whose lists have been read.';
   }
-  $('connection-models-body').innerHTML = rows.length
-    ? rows.join('')
-    : `<tr><td colspan="2">${message}</td></tr>`;
+  const models = (!state.modelMetadataError && state.modelMetadata) || [];
+  $('connection-models-body').innerHTML = models.length
+    ? models
+        .map(
+          (row, index) => `<tr>
+            <td>${esc(row.model)}</td>
+            <td>${row.connection === null ? '<span class="muted">not listed now</span>' : esc(row.connection)}</td>
+            <td>${metadataValue(row, 'context_length', nf.format)}</td>
+            <td>${metadataValue(row, 'max_completion_tokens', nf.format)}</td>
+            <td>${metadataValue(row, 'supported_efforts', (levels) => levels.join(', '))}</td>
+            <td class="num"><button class="link" data-metadata="${index}" aria-label="Edit details of ${esc(row.model)}">Edit</button></td>
+          </tr>`,
+        )
+        .join('')
+    : `<tr><td colspan="6">${message}</td></tr>`;
+}
+
+// The value clients are told, and where it came from when it was set by hand: the engine's own is named beside it, so
+// an override that has fallen out of step with the engine can be seen.
+function metadataValue(row, field, format) {
+  const set = row.override[field];
+  const detected = row.detected[field];
+  if (set === undefined) return detected === undefined ? '<span class="muted">unknown</span>' : esc(format(detected));
+  const engine = detected === undefined ? 'set by hand' : `set by hand, engine says ${format(detected)}`;
+  return `${esc(format(set))}<br><span class="muted">${esc(engine)}</span>`;
+}
+
+function editMetadata(row) {
+  const form = $('metadata-form');
+  $('metadata-title').textContent = row.model;
+  $('metadata-error').hidden = true;
+  for (const field of ['context_length', 'max_completion_tokens', 'supported_efforts']) {
+    // The detected value is shown as the placeholder: it is what an empty field leaves in place.
+    form.elements[field].value = [row.override[field] ?? ''].flat().join(', ');
+    form.elements[field].placeholder = [row.detected[field] ?? 'unknown'].flat().join(', ');
+  }
+  form.onsubmit = async (event) => {
+    event.preventDefault();
+    const number = (field) => (form.elements[field].value === '' ? null : Number(form.elements[field].value));
+    const efforts = form.elements.supported_efforts.value.split(',').map((word) => word.trim()).filter(Boolean);
+    try {
+      await api('/api/models', {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          model: row.model,
+          context_length: number('context_length'),
+          max_completion_tokens: number('max_completion_tokens'),
+          supported_efforts: efforts.length ? efforts : null,
+        }),
+      });
+    } catch (err) {
+      // Said in the dialog, which stays open over the page's own notice with what was typed still in it.
+      $('metadata-error').textContent = String(err?.message || 'The values could not be saved.');
+      $('metadata-error').hidden = false;
+      return;
+    }
+    $('metadata').close();
+    await loadModelMetadata();
+    // The button the dialog was opened from was drawn again, so focus is given to the one in its place.
+    const index = state.modelMetadata.findIndex((now) => now.model === row.model && now.connection === row.connection);
+    document.querySelector(`[data-metadata="${index}"]`)?.focus();
+  };
+  $('metadata').showModal();
 }
 
 // What a connection did in the last day. A failure is a request it was sent and did not answer, or whose answer
@@ -1762,6 +1838,7 @@ $('scrim').addEventListener('click', () => {
 });
 narrow.addEventListener('change', labelRail);
 $('confirm-cancel').addEventListener('click', () => $('confirm').close());
+$('metadata-cancel').addEventListener('click', () => $('metadata').close());
 
 for (const [button, fields] of [['key-advanced', 'key-advanced-fields'], ['connection-advanced', 'connection-advanced-fields']]) {
   $(button).addEventListener('click', () => {
@@ -2170,6 +2247,10 @@ document.addEventListener('click', async (event) => {
     } catch (err) {
       report(err);
     }
+    return;
+  }
+  if (button.dataset.metadata) {
+    editMetadata(state.modelMetadata[Number(button.dataset.metadata)]);
     return;
   }
   if (button.hasAttribute('data-refresh-models')) {
