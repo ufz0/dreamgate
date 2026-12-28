@@ -104,6 +104,14 @@ pub const SCHEMA: &[&str] = &[
         disabled INTEGER NOT NULL DEFAULT 0,
         private INTEGER NOT NULL DEFAULT 0
     )",
+    // The accounts a private model is given to besides the admins, who need no row. The model is written without
+    // `:latest`, because a name with and without it is one model. A database written before this gains the table
+    // empty, so its private models stay with the admins until one is given to someone.
+    "CREATE TABLE IF NOT EXISTS model_access (
+        user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        model TEXT NOT NULL,
+        PRIMARY KEY (user_id, model)
+    )",
 ];
 
 // The indexes are made at the end of the migration rather than with the tables: a table that is
@@ -414,7 +422,7 @@ async fn add_last_models(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     Ok(())
 }
 
-// Whether a model is left out of the model list, and whether it is kept to admins. A row written before either could
+// Whether a model is left out of the model list, and whether it is private. A row written before either could
 // be said keeps its values, and its model stays offered to everyone.
 async fn add_model_access(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     for column in ["disabled", "private"] {
