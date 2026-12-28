@@ -1132,7 +1132,7 @@ function renderConnectionModels() {
     ? models
         .map(
           (row, index) => `<tr class="${row.disabled ? 'off' : ''}">
-            <td>${esc(row.model)}${row.private ? '<br><span class="muted">private</span>' : ''}</td>
+            <td>${esc(row.model)}${row.private ? `<br><span class="muted">${privateNote(row.users.length)}</span>` : ''}</td>
             <td>${row.connection === null ? '<span class="muted">not listed now</span>' : esc(row.connection)}</td>
             <td>${metadataValue(row, 'context_length', nf.format)}</td>
             <td>${metadataValue(row, 'max_completion_tokens', nf.format)}</td>
@@ -1141,11 +1141,17 @@ function renderConnectionModels() {
               <button class="link" data-metadata="${index}" aria-label="Edit details of ${esc(row.model)}">Edit</button>
               <button class="link" data-access="disabled" data-row="${index}" aria-label="${row.disabled ? 'Enable' : 'Disable'} ${esc(row.model)}">${row.disabled ? 'Enable' : 'Disable'}</button>
               <button class="link" data-access="private" data-row="${index}" aria-label="Make ${esc(row.model)} ${row.private ? 'public' : 'private'}">${row.private ? 'Make public' : 'Make private'}</button>
+              ${row.private ? `<button class="link" data-manage="${index}" aria-label="Manage access to ${esc(row.model)}">Manage access</button>` : ''}
             </td>
           </tr>`,
         )
         .join('')
     : `<tr><td colspan="6">${message}</td></tr>`;
+}
+
+function privateNote(users) {
+  if (!users) return 'private, admins only';
+  return `private, admins and ${nf.format(users)} ${users === 1 ? 'user' : 'users'}`;
 }
 
 // The value clients are told, and where it came from when it was set by hand: the engine's own is named beside it, so
@@ -1212,6 +1218,98 @@ function editMetadata(row) {
     focusModel(row, '[data-metadata]');
   };
   $('metadata').showModal();
+}
+
+// Who may use a private model besides the admins. The accounts and the model are read when the window opens, because
+// either can have changed since the page was loaded. What is picked is kept apart from the rows, so a search that
+// hides an account does not drop it.
+async function manageAccess(row) {
+  let [{ users }] = await Promise.all([api('/api/stats/summary'), loadModelMetadata()]);
+  if (state.modelMetadataError) throw new Error(state.modelMetadataError);
+  const now = state.modelMetadata.find((model) => model.model === row.model && model.private);
+  if (!now) {
+    notice(`${row.model} is not private any more.`, 'error');
+    return;
+  }
+  let members = users.filter((user) => user.role !== 'admin');
+  const picked = new Set(now.users.filter((id) => members.some((user) => user.id === id)));
+  // One account that was deleted while the window was open would refuse every save, so it is taken off and named.
+  const dropDeleted = async () => {
+    const gone = members;
+    ({ users } = await api('/api/stats/summary'));
+    members = users.filter((user) => user.role !== 'admin');
+    const names = gone.filter((user) => picked.has(user.id) && !members.some((now) => now.id === user.id)).map((user) => user.username);
+    for (const id of picked) if (!members.some((user) => user.id === id)) picked.delete(id);
+    draw();
+    return names;
+  };
+  const search = $('access-search');
+  const matches = (list) => list.filter((user) => user.username.toLowerCase().includes(search.value.trim().toLowerCase()));
+  const count = () => {
+    const shown = matches(members);
+    $('access-count').textContent = `${nf.format(picked.size)} of ${nf.format(members.length)} selected`;
+    $('access-all').hidden = !shown.length;
+    $('access-all').textContent = shown.every((user) => picked.has(user.id)) ? 'Clear all' : 'Select all';
+  };
+  const draw = () => {
+    $('access-users').innerHTML =
+      matches(users)
+        .map((user) => {
+          const admin = user.role === 'admin';
+          const note = admin ? 'admin' : !user.enabled ? 'disabled' : user.pending ? 'waiting for approval' : '';
+          return `<label><input type="checkbox" value="${user.id}"${admin || picked.has(user.id) ? ' checked' : ''}${admin ? ' disabled' : ''}><span class="name">${esc(user.username)}</span>${note ? `<span class="muted">${note}</span>` : ''}</label>`;
+        })
+        .join('') || '<p>No users found.</p>';
+    count();
+  };
+  $('access-model').textContent = row.model;
+  $('access-error').hidden = true;
+  search.value = '';
+  search.oninput = draw;
+  // Enter in a search looks something up; here it would save the list.
+  search.onkeydown = (event) => {
+    if (event.key === 'Enter') event.preventDefault();
+  };
+  $('access-users').onchange = (event) => {
+    const id = Number(event.target.value);
+    if (event.target.checked) picked.add(id);
+    else picked.delete(id);
+    count();
+  };
+  // Only what the search shows, so a part of a name can pick out a group.
+  $('access-all').onclick = () => {
+    const shown = matches(members);
+    const clear = shown.every((user) => picked.has(user.id));
+    for (const user of shown) {
+      if (clear) picked.delete(user.id);
+      else picked.add(user.id);
+    }
+    draw();
+  };
+  $('access-form').onsubmit = async (event) => {
+    event.preventDefault();
+    try {
+      await api('/api/models/access', {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ model: row.model, users: [...picked] }),
+      });
+    } catch (err) {
+      const deleted = await dropDeleted().catch(() => []);
+      $('access-error').textContent = deleted.length
+        ? `Not saved: ${deleted.join(', ')} ${deleted.length === 1 ? 'was' : 'were'} deleted. Save again to continue without them.`
+        : String(err?.message || 'The access could not be saved.');
+      $('access-error').hidden = false;
+      return;
+    }
+    $('access').close();
+    await loadModelMetadata();
+    focusModel(row, '[data-manage]');
+  };
+  draw();
+  // The table was drawn again, and closing the window gives focus back to the button that has it now.
+  focusModel(row, '[data-manage]');
+  $('access').showModal();
 }
 
 // What a connection did in the last day. A failure is a request it was sent and did not answer, or whose answer
@@ -1843,6 +1941,7 @@ $('scrim').addEventListener('click', () => {
 narrow.addEventListener('change', labelRail);
 $('confirm-cancel').addEventListener('click', () => $('confirm').close());
 $('metadata-cancel').addEventListener('click', () => $('metadata').close());
+$('access-cancel').addEventListener('click', () => $('access').close());
 
 for (const [button, fields] of [['key-advanced', 'key-advanced-fields'], ['connection-advanced', 'connection-advanced-fields']]) {
   $(button).addEventListener('click', () => {
@@ -2255,6 +2354,14 @@ document.addEventListener('click', async (event) => {
   }
   if (button.dataset.metadata) {
     editMetadata(state.modelMetadata[Number(button.dataset.metadata)]);
+    return;
+  }
+  if (button.dataset.manage) {
+    try {
+      await manageAccess(state.modelMetadata[Number(button.dataset.manage)]);
+    } catch (err) {
+      report(err);
+    }
     return;
   }
   if (button.dataset.access) {

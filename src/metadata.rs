@@ -177,7 +177,7 @@ pub struct Override {
     pub values: Metadata,
     // Left out of the model list for everyone. A request that names the model is still sent.
     pub disabled: bool,
-    // Kept to the accounts of admins, in the list and for every request.
+    // Kept to the admins and the accounts it is given to, in the list and for every request.
     pub private: bool,
 }
 
@@ -208,17 +208,40 @@ fn row_to_override(row: &SqliteRow) -> Override {
     }
 }
 
-// The private models an account may not use, which is none for an admin. The role is read with them on every request
-// rather than kept with the key, so an account that stops being an admin loses them at once.
+// The private models an account may not use: none for an admin, and for anyone else those it was not given. Both are
+// read on every request rather than kept with the key, so an account that stops being an admin, or that a model is
+// taken from, loses it at once.
 pub async fn withheld(st: &State, user_id: i64) -> Result<Vec<String>, sqlx::Error> {
     let rows = sqlx::query(
         "SELECT model FROM model_overrides WHERE private = 1 \
-         AND NOT EXISTS (SELECT 1 FROM users WHERE id = ? AND role = 'admin')",
+         AND NOT EXISTS (SELECT 1 FROM users WHERE id = ?1 AND role = 'admin') \
+         AND NOT EXISTS (SELECT 1 FROM model_access AS given WHERE given.user_id = ?1 \
+         AND model_overrides.model IN (given.model, given.model || ':latest'))",
     )
     .bind(user_id)
     .fetch_all(&st.pool)
     .await?;
     Ok(rows.iter().map(|row| row.get("model")).collect())
+}
+
+// The name a model's accounts are kept under, which is the same for both names it answers to.
+fn plain_name(model: &str) -> &str {
+    model.strip_suffix(":latest").unwrap_or(model)
+}
+
+// The accounts each private model is given to, by its plain name.
+async fn given(st: &State) -> Result<HashMap<String, Vec<i64>>, sqlx::Error> {
+    let rows = sqlx::query("SELECT model, user_id FROM model_access ORDER BY user_id")
+        .fetch_all(&st.pool)
+        .await?;
+    let mut given: HashMap<String, Vec<i64>> = HashMap::new();
+    for row in &rows {
+        given
+            .entry(row.get("model"))
+            .or_default()
+            .push(row.get("user_id"));
+    }
+    Ok(given)
 }
 
 pub fn is_withheld(withheld: &[String], model: &str) -> bool {
@@ -293,6 +316,11 @@ pub async fn list(AxumState(st): AxumState<State>, caller: Caller) -> Response {
         Ok(overrides) => overrides,
         Err(err) => return server_error(err),
     };
+    let given = match given(&st).await {
+        Ok(given) => given,
+        Err(err) => return server_error(err),
+    };
+    let users = |model: &str| given.get(plain_name(model)).cloned().unwrap_or_default();
     // Told as a request reads it, where a name and its `:latest` are one model.
     let private: Vec<String> = overrides
         .iter()
@@ -310,6 +338,7 @@ pub async fn list(AxumState(st): AxumState<State>, caller: Caller) -> Response {
                 "override": set.values,
                 "disabled": set.disabled,
                 "private": is_withheld(&private, &listed.id),
+                "users": users(&listed.id),
             }));
         }
     }
@@ -331,6 +360,7 @@ pub async fn list(AxumState(st): AxumState<State>, caller: Caller) -> Response {
             "override": set.values,
             "disabled": set.disabled,
             "private": is_withheld(&private, model),
+            "users": users(model),
         }));
     }
     Json(json!({ "models": models })).into_response()
@@ -399,7 +429,14 @@ pub async fn set(
     .bind(efforts)
     .execute(&st.pool)
     .await;
-    finish(&st, written).await
+    let cleared = match written {
+        Ok(_) => sqlx::query(FORGET_EMPTY).execute(&st.pool).await,
+        Err(err) => Err(err),
+    };
+    match cleared {
+        Ok(_) => Json(json!({ "ok": true })).into_response(),
+        Err(err) => server_error(err),
+    }
 }
 
 #[derive(Deserialize)]
@@ -431,48 +468,131 @@ pub async fn set_access(
             "model is required",
         );
     }
-    let written = sqlx::query(
+    match change_access(&st, model, body.disabled, body.private).await {
+        Ok(()) => Json(json!({ "ok": true })).into_response(),
+        Err(err) => server_error(err),
+    }
+}
+
+// The accounts of models that are not private.
+const FORGET_USERS: &str = "DELETE FROM model_access WHERE NOT EXISTS (SELECT 1 FROM model_overrides AS kept \
+     WHERE kept.private = 1 AND kept.model IN (model_access.model, model_access.model || ':latest'))";
+
+// The accounts a model was given to go when it is public, so making it private again starts with the admins alone
+// rather than with a list nobody remembers. That has to hold when this stops partway or two admins change the model at
+// once, so it is one transaction, and what an older version, which knows no accounts, left behind is dropped first.
+async fn change_access(
+    st: &State,
+    model: &str,
+    disabled: Option<bool>,
+    private: Option<bool>,
+) -> Result<(), sqlx::Error> {
+    let mut tx = st.pool.begin().await?;
+    sqlx::query(FORGET_USERS).execute(&mut *tx).await?;
+    sqlx::query(
         "INSERT INTO model_overrides (model, disabled, private) VALUES (?1, COALESCE(?2, 0), COALESCE(?3, 0)) \
          ON CONFLICT (model) DO UPDATE SET disabled = COALESCE(?2, disabled), private = COALESCE(?3, private)",
     )
     .bind(model)
-    .bind(body.disabled)
-    .bind(body.private)
-    .execute(&st.pool)
-    .await;
-    if written.is_err() || body.private != Some(false) {
-        return finish(&st, written).await;
-    }
-    // Either name keeps the model private, so making it public clears the other one too.
-    let name = model.strip_suffix(":latest").unwrap_or(model);
-    let written =
+    .bind(disabled)
+    .bind(private)
+    .execute(&mut *tx)
+    .await?;
+    if private == Some(false) {
+        // Either name keeps the model private, so making it public clears the other one too.
         sqlx::query("UPDATE model_overrides SET private = 0 WHERE model IN (?1, ?1 || ':latest')")
-            .bind(name)
-            .execute(&st.pool)
-            .await;
-    finish(&st, written).await
+            .bind(plain_name(model))
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(FORGET_USERS).execute(&mut *tx).await?;
+    }
+    sqlx::query(FORGET_EMPTY).execute(&mut *tx).await?;
+    tx.commit().await
+}
+
+#[derive(Deserialize)]
+pub struct SetUsers {
+    pub model: String,
+    pub users: Vec<i64>,
+}
+
+// Gives a private model to exactly these accounts besides the admins: one left out loses it.
+pub async fn set_users(
+    AxumState(st): AxumState<State>,
+    caller: Caller,
+    Json(body): Json<SetUsers>,
+) -> Response {
+    if caller.role != "admin" {
+        return error(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "only an admin can change who may use a model",
+        );
+    }
+    let model = plain_name(body.model.trim());
+    if model.is_empty() {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "model is required",
+        );
+    }
+    let mut users = body.users;
+    users.sort_unstable();
+    users.dedup();
+    match replace_users(&st, model, &users).await {
+        Ok(None) => Json(json!({ "ok": true })).into_response(),
+        Ok(Some(refusal)) => refusal,
+        Err(err) => server_error(err),
+    }
+}
+
+// All of the list or none of it: what is refused halfway leaves the accounts as they were, because the transaction is
+// dropped. It starts with the write, so the model cannot be made public between the check and the end.
+async fn replace_users(
+    st: &State,
+    model: &str,
+    users: &[i64],
+) -> Result<Option<Response>, sqlx::Error> {
+    let mut tx = st.pool.begin().await?;
+    sqlx::query("DELETE FROM model_access WHERE model = ?")
+        .bind(model)
+        .execute(&mut *tx)
+        .await?;
+    let private = sqlx::query(
+        "SELECT 1 FROM model_overrides WHERE private = 1 AND model IN (?1, ?1 || ':latest')",
+    )
+    .bind(model)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if private.is_none() {
+        return Ok(Some(error(
+            StatusCode::CONFLICT,
+            "conflict",
+            "the model is not private, so every account can use it",
+        )));
+    }
+    for user in users {
+        let given = sqlx::query(
+            "INSERT INTO model_access (user_id, model) SELECT id, ?2 FROM users WHERE id = ?1",
+        )
+        .bind(user)
+        .bind(model)
+        .execute(&mut *tx)
+        .await?;
+        if given.rows_affected() == 0 {
+            return Ok(Some(error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                format!("no account with the id {user}"),
+            )));
+        }
+    }
+    tx.commit().await?;
+    Ok(None)
 }
 
 // A row that no longer says anything about its model is removed, so a model an admin went back on is one nothing was
 // ever set for.
-async fn finish(
-    st: &State,
-    written: Result<sqlx::sqlite::SqliteQueryResult, sqlx::Error>,
-) -> Response {
-    let cleared = match written {
-        Ok(_) => {
-            sqlx::query(
-                "DELETE FROM model_overrides WHERE context_length IS NULL \
-                 AND max_completion_tokens IS NULL AND supported_efforts IS NULL \
-                 AND disabled = 0 AND private = 0",
-            )
-            .execute(&st.pool)
-            .await
-        }
-        Err(err) => Err(err),
-    };
-    match cleared {
-        Ok(_) => Json(json!({ "ok": true })).into_response(),
-        Err(err) => server_error(err),
-    }
-}
+const FORGET_EMPTY: &str = "DELETE FROM model_overrides WHERE context_length IS NULL \
+     AND max_completion_tokens IS NULL AND supported_efforts IS NULL AND disabled = 0 AND private = 0";

@@ -1518,7 +1518,7 @@ async fn admitted_request(
 // itself: a model the key pins, or a connection's default, is sent in place of the one a client names, so the id is
 // then another name for that model and carries its context window rather than its own.
 //
-// A model an admin turned off is left out, and so is a private one unless the key belongs to an admin.
+// A model an admin turned off is left out, and so is a private one the key's account may not use.
 fn merged_models(
     key: &KeyInfo,
     candidates: &[Connection],
