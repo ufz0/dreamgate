@@ -32,8 +32,9 @@ pub struct Connection {
     // The models the connection listed at its last check that could read its list. None means no list has been
     // read, which is not the same as a list with nothing in it.
     pub models: Option<Vec<Listed>>,
-    // The last list that could be read, kept when a later answer is not one. Routing does not use it, because what
-    // the connection serves is no longer known, but a private model it named is still kept back by it.
+    // The last list that could be read and named a model, kept when a later answer is no list or an empty one.
+    // Routing does not use it, because what the connection serves is no longer known, but a private model it named is
+    // still kept back by it.
     pub last_models: Option<Vec<Listed>>,
     pub kind: Kind,
 }
@@ -449,7 +450,7 @@ pub async fn check(st: &State, connection: &Connection) -> Checked {
         .and_then(|models| serde_json::to_string(models).ok());
     let _ = sqlx::query(
         "UPDATE connections SET health = 'ok', last_checked_at = ?1, models = ?2, \
-         last_models = COALESCE(?2, models, last_models) WHERE id = ?3",
+         last_models = COALESCE(NULLIF(?2, '[]'), NULLIF(models, '[]'), last_models) WHERE id = ?3",
     )
     .bind(crate::clock::now())
     .bind(models)

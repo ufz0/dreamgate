@@ -9739,6 +9739,14 @@ async fn a_private_model_is_used_by_admins_alone() {
             (&member_key, json!({ "model": "open", "models": "secret" })),
             (
                 &member_key,
+                json!({ "model": "open", "models": { "secret": {} } }),
+            ),
+            (
+                &member_key,
+                json!({ "model": "open", "context_window_fallbacks": [{ "open": ["secret"] }] }),
+            ),
+            (
+                &member_key,
                 json!({ "model": "open", "models": { "0": "secret" } }),
             ),
             (
@@ -9777,6 +9785,16 @@ async fn a_private_model_is_used_by_admins_alone() {
         assert_eq!(status, StatusCode::OK, "{model}");
     }
 
+    // A fallback that is a request of its own names a model in one field, and the rest of it is not read as names.
+    let (status, _) = ask(
+        &router,
+        &member_key,
+        "/v1/chat/completions",
+        json!({ "model": "open", "fallbacks": [{ "model": "open", "messages": [{ "role": "user", "content": "hi" }] }] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
     // The default of a connection is sent in place of what the client names, so it is what counts.
     sqlx::query("UPDATE connections SET default_model = 'secret' WHERE id = ?")
         .bind(id)
@@ -9805,8 +9823,8 @@ async fn a_private_model_is_used_by_admins_alone() {
     assert_eq!(status, StatusCode::FORBIDDEN);
 }
 
-// An engine that answers a check with something that is no list, while it loads or behind a proxy that fails, still runs
-// what it listed before, so the private model stays kept back until a list says otherwise.
+// An engine that answers a check with something that is no list, or an empty one, while it loads or behind a proxy that
+// fails, still runs what it listed before, so the private model stays kept back until a list names something else.
 #[tokio::test]
 async fn a_private_model_stays_private_when_its_list_can_no_longer_be_read() {
     let router = build_router(test_state().await);
@@ -9826,9 +9844,11 @@ async fn a_private_model_stays_private_when_its_list_can_no_longer_be_read() {
         json!({ "model": "secret", "private": true }),
     )
     .await;
-    engine.answer("/v1/models", json!({ "status": "loading" }));
-    // Twice, because the second check finds no list where the first one found the last.
-    for _ in 0..2 {
+    // Each more than once, because a later check finds no list where the first one found the last.
+    let loading = json!({ "status": "loading" });
+    let empty = json!({ "object": "list", "data": [] });
+    for answer in [&loading, &loading, &empty, &empty, &loading] {
+        engine.answer("/v1/models", answer.clone());
         check_connection(&router, &admin, id).await;
         for body in [json!({ "model": "anything" }), json!({})] {
             let (status, _) = ask(&router, &member_key, "/v1/chat/completions", body).await;
@@ -9960,4 +9980,44 @@ async fn overrides_written_before_model_access_keep_their_values_and_stay_public
     let listed = listed_for(&router, &member_key).await;
     assert_eq!(listed[0]["id"], "m");
     assert_eq!(listed[0]["context_length"], 9);
+}
+
+// An update changes the page and its script together, and a cache that kept one of the two breaks the page.
+#[tokio::test]
+async fn the_dashboards_files_are_asked_for_again_after_an_update() {
+    let router = build_router(test_state().await);
+    let get = async |path: &str| {
+        let request = Request::get(path).body(Body::empty()).unwrap();
+        let response = call(&router, request).await;
+        let status = response.status();
+        let headers = response.headers().clone();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        (status, headers, String::from_utf8(body.to_vec()).unwrap())
+    };
+    let (_, _, page) = get("/").await;
+    assert_eq!(get("/index.html").await.2, page);
+    for (attribute, file) in [("href", "style.css"), ("src", "app.js")] {
+        let start = page
+            .find(&format!("{attribute}=\"{file}?v="))
+            .unwrap_or_else(|| panic!("{file} is named without its contents"));
+        let named = page[start..].split('"').nth(1).unwrap();
+        let (status, _, body) = get(&format!("/{named}")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body,
+            std::fs::read_to_string(format!("web/{file}")).unwrap()
+        );
+    }
+    for path in ["/", "/app.js", "/style.css", "/favicon.svg"] {
+        let (status, headers, _) = get(path).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        assert_eq!(headers["cache-control"], "no-cache", "{path}");
+    }
+    assert_eq!(get("/missing.js").await.0, StatusCode::NOT_FOUND);
+    // What a route of the API or the gateway answers keeps the headers it had.
+    let (_, headers, _) = get("/api/settings").await;
+    assert_eq!(headers.get("cache-control"), None);
+    let (status, headers, _) = get("/v1/nothing").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(headers.get("cache-control"), None);
 }

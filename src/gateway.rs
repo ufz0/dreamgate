@@ -1178,12 +1178,17 @@ async fn admitted_request(
     };
     // A private model is refused by leaving out the connections that would be sent it, so a request that fails over
     // cannot reach it either. A request can name more models for the upstream to fall back to, OpenRouter's in
-    // `models` and LiteLLM's in `fallbacks`, and each of those counts the same.
-    let fallbacks: Vec<&str> = ["models", "fallbacks"]
-        .into_iter()
-        .filter_map(|field| body.get(field))
-        .flat_map(texts)
-        .collect();
+    // `models` and LiteLLM's in the others, and each of those counts the same.
+    let fallbacks: Vec<&str> = [
+        "models",
+        "fallbacks",
+        "context_window_fallbacks",
+        "content_policy_fallbacks",
+    ]
+    .into_iter()
+    .filter_map(|field| body.get(field))
+    .flat_map(model_names)
+    .collect();
     let candidates: Vec<&Connection> = order_by_model(endpoint, &key, &candidates, requested)
         .into_iter()
         .filter(|conn| {
@@ -1535,7 +1540,8 @@ fn merged_models(
                     (conn, sent.unwrap_or_else(|| model.id.clone()))
                 })
                 .find(|(conn, sent)| !metadata::refuses(withheld, conn, Some(sent)));
-            // With a private model pinned or as the default everywhere, the id would only ever be refused.
+            // With a private model pinned or as the default everywhere, a chat with the id would only ever be refused.
+            // An embedding is sent the id itself and could still be answered, but nothing here says which ids embed.
             let Some((sent_to, sent)) = first else {
                 continue;
             };
@@ -1597,12 +1603,19 @@ fn without_hidden(
     Bytes::from(answer.to_string())
 }
 
-// Every text in a value, however deep it stands.
-fn texts(value: &Value) -> Vec<&str> {
+// Every name a field of fallbacks can give a model by, however deep it stands: a text, the key of an object, or the
+// `model` of one that is a request of its own, whose other fields are not names.
+fn model_names(value: &Value) -> Vec<&str> {
     match value {
         Value::String(text) => vec![text],
-        Value::Array(values) => values.iter().flat_map(texts).collect(),
-        Value::Object(fields) => fields.values().flat_map(texts).collect(),
+        Value::Array(values) => values.iter().flat_map(model_names).collect(),
+        Value::Object(fields) => match fields.get("model") {
+            Some(model) => model_names(model),
+            None => fields
+                .iter()
+                .flat_map(|(key, value)| std::iter::once(key.as_str()).chain(model_names(value)))
+                .collect(),
+        },
         _ => Vec::new(),
     }
 }

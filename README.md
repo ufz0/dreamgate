@@ -158,6 +158,12 @@ location / {
 }
 ```
 
+The dashboard's files are sent with `Cache-Control: no-cache`, so a cache in front or a browser asks whether they
+have changed before using what it kept, and the page names `app.js` and `style.css` with a fingerprint of their
+contents (`app.js?v=…`), so an update shows at once even behind a proxy that keeps files for longer than it is
+told, as Cloudflare does by default. The page itself must not be cached, and the query string has
+to count as part of the address, which is how Cloudflare behaves unless a rule or its caching level says otherwise.
+
 The gateway takes a request body of up to 2 MB (`BODY_LIMIT` in `src/lib.rs`), so `client_max_body_size` larger
 than that only lets a proxy pass on what the gateway then refuses. `proxy_read_timeout` has to stay above both
 time limits above if either is raised.
@@ -448,15 +454,16 @@ An admin can also hide a model, on the Connections page or with `PATCH /api/mode
 - A **private** model can only be used with a key of an admin's account. For any other key it is left out of the
   list, and a request that would be sent it is answered 403 `model_not_allowed` before any connection is asked,
   whether the client named it, the key pins it, a connection has it as its default, or it stands among the
-  fallbacks in OpenRouter's `models` or LiteLLM's `fallbacks`. `name` and `name:latest` are the same model here.
-  An engine that runs
-  one model answers to any name with it, so for these keys a connection that lists a private model is only sent
-  the other models it lists, and a request that names something else, or nothing, goes to the next connection or
-  is refused. What a connection serves is known from the last list that could be read, so one whose list was never
-  read is only kept from the private names. A model that picks among others on the upstream's side, as
-  `openrouter/auto` does, can pick a private one, so make it private as well. An id is not listed when every chat
-  request for it would be refused, because the key pins a private model or a connection's default is one. The
-  account's role is read with every request.
+  fallbacks in OpenRouter's `models` or LiteLLM's `fallbacks`, `context_window_fallbacks` or
+  `content_policy_fallbacks`. `name` and `name:latest` are the same model here. An engine that runs one model
+  answers to any name with it, so for these keys a connection that lists a private model is only sent the other
+  models it lists, and a request that names something else, or nothing, goes to the next connection or is
+  refused. What a connection serves is known from the last list that named a model, so an engine that lists
+  nothing while it loads is still kept back, and one whose list was never read is only kept from the private
+  names. A model that picks among others on the upstream's side, as `openrouter/auto` does, can pick a private
+  one, so make it private as well. An id is not listed when every chat request for it would be refused, because
+  the key pins a private model or a connection's default is one; an embedding, which is sent the model it names,
+  may still be answered. The account's role is read with every request.
 
 The list is answered from what the last check stored and waits for no engine. An engine that stops answering keeps
 the values it gave last, and they come back with its models when it is up again.
@@ -1050,8 +1057,9 @@ the connection does not list, no name, a pin, a default and a fallback, at each 
 reaching the engine, no failover to it, none opened by a check whose answer is no list, and an account that
 stops being an admin losing it — a list passed on from
 a connection hiding the same models, both set by an admin alone and added off to a table written before them,
-the activity history paged by row with each page
-naming the next, narrowed by key, account, model, outcome and whole UTC days, a member's history being
+the dashboard's files sent with `no-cache` and its page naming the script and the style by their contents, the
+activity history paged by row with each page naming the next, narrowed by key, account, model, outcome and
+whole UTC days, a member's history being
 its own and another account's refused, a filter that cannot be read refused, the CSV export carrying
 every matching row across the pages it is read in with empty cells for what nothing reported, quoting
 and a formula written as text at a cell's start, after a `;`, after a line break and after a quote that

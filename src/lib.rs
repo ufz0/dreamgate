@@ -19,10 +19,10 @@ pub mod stats;
 pub mod tokens;
 pub mod usage;
 pub mod users;
+pub mod web;
 
 use axum::extract::DefaultBodyLimit;
 use axum::{Router, middleware, routing};
-use tower_http::services::ServeDir;
 
 use crate::state::State;
 
@@ -113,7 +113,7 @@ pub fn build_router(st: State) -> Router {
         .route("/metrics", routing::get(metrics::scrape))
         .merge(gateway)
         .nest("/api", public.merge(private))
-        .fallback_service(ServeDir::new("web"))
+        .merge(web::files())
         .with_state(st)
         // The largest request body taken, which is axum's default, stated so that the README and the
         // proxy recipe in it do not change with an upgrade of axum.

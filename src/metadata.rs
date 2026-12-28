@@ -229,12 +229,14 @@ pub fn is_withheld(withheld: &[String], model: &str) -> bool {
 
 // Whether a connection may be sent this model for an account these are withheld from. The private name is not the only
 // way to reach a private model: an engine that runs one model answers to any name with it, and to none. So a
-// connection that lists a private model is only sent a name it lists. An answer that is no list does not open it: the
-// last list that was read still counts.
+// connection that lists a private model is only sent a name it lists. An answer that is no list, or lists
+// nothing, does not open it: the last list that named a model still counts, because an engine that loads one can say
+// either and answer all the same.
 pub fn refuses(withheld: &[String], connection: &Connection, sent: Option<&str>) -> bool {
     let mut listed = connection
         .models
         .as_ref()
+        .filter(|models| !models.is_empty())
         .or(connection.last_models.as_ref())
         .into_iter()
         .flatten();
@@ -328,7 +330,7 @@ pub async fn list(AxumState(st): AxumState<State>, caller: Caller) -> Response {
             "detected": {},
             "override": set.values,
             "disabled": set.disabled,
-            "private": set.private,
+            "private": is_withheld(&private, model),
         }));
     }
     Json(json!({ "models": models })).into_response()
