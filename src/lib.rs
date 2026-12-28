@@ -69,6 +69,7 @@ pub fn build_router(st: State) -> Router {
                 .put(metadata::set)
                 .patch(metadata::set_access),
         )
+        .route("/models/access", routing::put(metadata::set_users))
         .route(
             "/connections/refresh-models",
             routing::post(registry::refresh_models),

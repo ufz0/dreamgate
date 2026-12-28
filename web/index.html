@@ -363,6 +363,21 @@
   </form>
 </dialog>
 
+<dialog id="access">
+  <form id="access-form">
+    <h2>Manage access</h2>
+    <p id="access-model"></p>
+    <label class="field">Search users<input id="access-search" type="search" autocomplete="off"></label>
+    <div class="access-count"><span class="muted" id="access-count" role="status"></span><button type="button" class="link" id="access-all"></button></div>
+    <div class="access-users" id="access-users" role="group" aria-label="Users"></div>
+    <p class="notice error" id="access-error" role="alert" hidden></p>
+    <div class="actions">
+      <button type="button" class="link" id="access-cancel">Cancel</button>
+      <button type="submit">Save</button>
+    </div>
+  </form>
+</dialog>
+
 <dialog id="confirm">
   <h2 id="confirm-title">Confirm</h2>
   <p id="confirm-text"></p>

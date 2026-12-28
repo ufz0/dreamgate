@@ -31,7 +31,8 @@ neither limit, a `kind` column is added to connections with `openai` as its valu
 made before it is sent what it was sent before, the `model_overrides` table is added empty, so every
 model is described by what its engine says until an admin sets something, that table's `disabled` and
 `private` columns are added off, so every model stays offered to everyone, a `last_models` column is
-added to connections empty and filled from their next check on, and existing accounts keep
+added to connections empty and filled from their next check on, the `model_access` table is added
+empty, so a private model stays with the admins until it is given to someone, and existing accounts keep
 their limits and are enabled by default. A connection row with no `max_concurrent` keeps its meaning: it never stated a
 capability, so the default applies to it, which is not the same as a capability of one. An account
 with no setup code keeps its meaning too where it has a password, which it signs in with as before;
@@ -451,19 +452,25 @@ An admin can also hide a model, on the Connections page or with `PATCH /api/mode
 
 - A **disabled** model is left out of `GET /v1/models` for every key, an admin's included. That is all it does: a
   request that names it is still sent.
-- A **private** model can only be used with a key of an admin's account. For any other key it is left out of the
-  list, and a request that would be sent it is answered 403 `model_not_allowed` before any connection is asked,
-  whether the client named it, the key pins it, a connection has it as its default, or it stands among the
-  fallbacks in OpenRouter's `models` or LiteLLM's `fallbacks`, `context_window_fallbacks` or
-  `content_policy_fallbacks`. `name` and `name:latest` are the same model here. An engine that runs one model
-  answers to any name with it, so for these keys a connection that lists a private model is only sent the other
-  models it lists, and a request that names something else, or nothing, goes to the next connection or is
-  refused. What a connection serves is known from the last list that named a model, so an engine that lists
-  nothing while it loads is still kept back, and one whose list was never read is only kept from the private
-  names. A model that picks among others on the upstream's side, as `openrouter/auto` does, can pick a private
-  one, so make it private as well. An id is not listed when every chat request for it would be refused, because
-  the key pins a private model or a connection's default is one; an embedding, which is sent the model it names,
-  may still be answered. The account's role is read with every request.
+- A **private** model can only be used with a key of an admin's account, or of an account an admin gave it to.
+  For any other key it is left out of the list, and a request that would be sent it is answered 403
+  `model_not_allowed` before any connection is asked, whether the client named it, the key pins it, a connection
+  has it as its default, or it stands among the fallbacks in OpenRouter's `models` or LiteLLM's `fallbacks`,
+  `context_window_fallbacks` or `content_policy_fallbacks`. `name` and `name:latest` are the same model here. An
+  engine that runs one model answers to any name with it, so for these keys a connection that lists a private
+  model is only sent the other models it lists, and a request that names something else, or nothing, goes to the
+  next connection or is refused. What a connection serves is known from the last list that named a model, so an
+  engine that lists nothing while it loads is still kept back, and one whose list was never read is only kept
+  from the private names. A model that picks among others on the upstream's side, as `openrouter/auto` does, can
+  pick a private one, so make it private as well. An id is not listed when every chat request for it would be
+  refused, because the key pins a private model or a connection's default is one; an embedding, which is sent the
+  model it names, may still be answered. The account's role and what it was given are read with every request.
+
+**Manage access** on the Connections page, or `PUT /api/models/access` (`model`, and `users` as the ids of
+accounts), gives a private model to exactly those accounts besides the admins, who always have it; one left out
+loses it with its next request. An id with no account refuses the whole list, and so does a model that is not
+private. Making a model public forgets its list, so one made private again starts with the admins alone, and an
+account that is deleted leaves every list.
 
 The list is answered from what the last check stored and waits for no engine. An engine that stops answering keeps
 the values it gave last, and they come back with its models when it is up again.
@@ -768,8 +775,10 @@ URL hash (`#/overview`, `#/activity`, `#/keys`, `#/connections`, `#/connect`, `#
   one, and **Edit** sets them by hand: a value set there says so, with what the engine says beside it when it says
   anything, and emptying a field goes back to the detected one. **Disable** takes the model out of the model
   list, and its row reads dimmer until it is enabled again; **Make private** keeps it to admins, and its row says
-  so. A model with anything set that no connection lists any more keeps a row, so it can be cleared. The page reads
-  this from `GET /api/models`, which is admin-only like the rest of the page.
+  so; **Manage access**, on a private model's row, opens the accounts with a search by name and a checkbox each,
+  where **Select all** picks the ones the search shows, and the row then says how many have it. A model with
+  anything set that no connection lists any more keeps a row, so it can be cleared. The page reads this from
+  `GET /api/models`, which is admin-only like the rest of the page.
   The round reads those lists every 30 seconds, and **Refresh model lists** asks for that read now instead of
   waiting for the next round, saying what each
   check read: how many models its list named, that the connection is down, or that it answered and no list
@@ -1054,9 +1063,10 @@ keeping its values and not holding the list, a list asked of an engine that hang
 to a database written before them with its stored lists still read, a disabled model left out of the list for
 everyone and still answered, a private one used by admins alone — by its name with and without `:latest`, a name
 the connection does not list, no name, a pin, a default and a fallback, at each endpoint, with nothing refused
-reaching the engine, no failover to it, none opened by a check whose answer is no list, and an account that
-stops being an admin losing it — a list passed on from
-a connection hiding the same models, both set by an admin alone and added off to a table written before them,
+reaching the engine, no failover to it, none opened by a check whose answer is no list, and an account that stops
+being an admin losing it — one given to accounts used by them and nobody else, until it is taken away, made
+public or the account is deleted, a list passed on from a connection hiding the same models, both set by an admin
+alone and added off to a table written before them,
 the dashboard's files sent with `no-cache` and its page naming the script and the style by their contents, the
 activity history paged by row with each page naming the next, narrowed by key, account, model, outcome and
 whole UTC days, a member's history being

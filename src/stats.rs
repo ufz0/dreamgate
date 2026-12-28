@@ -159,7 +159,7 @@ async fn grouped(
 // traffic arrives and a new account is found where its name sorts.
 async fn accounts(st: &State) -> Result<Vec<serde_json::Value>, sqlx::Error> {
     let rows = sqlx::query(
-        "SELECT u.id, u.username, u.enabled, u.pending, u.daily_token_cap, \
+        "SELECT u.id, u.username, u.role, u.enabled, u.pending, u.daily_token_cap, \
                 u.password_hash IS NOT NULL AS has_password, u.setup_code_expires_at, COUNT(r.id) AS requests, \
                 COALESCE(SUM(r.total_tokens), 0) AS tokens, \
                 COALESCE(SUM(r.prompt_tokens), 0) AS prompt_tokens, \
@@ -175,6 +175,7 @@ async fn accounts(st: &State) -> Result<Vec<serde_json::Value>, sqlx::Error> {
             json!({
                 "id": row.get::<i64, _>("id"),
                 "username": row.get::<String, _>("username"),
+                "role": row.get::<String, _>("role"),
                 "enabled": row.get::<i64, _>("enabled") != 0,
                 "pending": row.get::<i64, _>("pending") != 0,
                 "daily_token_cap": row.get::<Option<i64>, _>("daily_token_cap"),

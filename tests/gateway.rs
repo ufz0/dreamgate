@@ -9208,7 +9208,7 @@ async fn a_value_set_by_hand_beats_the_detected_one_until_it_is_cleared() {
         json!({ "models": [{
             "model": "org/qwen", "connection": "llama",
             "detected": { "context_length": 65536, "supported_efforts": ["low", "medium", "high"] },
-            "override": { "context_length": 1000 }, "disabled": false, "private": false,
+            "override": { "context_length": 1000 }, "disabled": false, "private": false, "users": [],
         }] })
     );
 
@@ -9218,7 +9218,7 @@ async fn a_value_set_by_hand_beats_the_detected_one_until_it_is_cleared() {
         get_json(&router, "/api/models", &cookie).await,
         json!({ "models": [{
             "model": "org/qwen", "connection": null, "detected": {}, "override": { "context_length": 1000 },
-            "disabled": false, "private": false,
+            "disabled": false, "private": false, "users": [],
         }] })
     );
     engine.lists(json!([llama_entry("org/qwen")]));
@@ -9950,9 +9950,212 @@ async fn only_an_admin_disables_a_model_or_makes_it_private() {
         get_json(&router, "/api/models", &admin).await,
         json!({ "models": [{
             "model": "m", "connection": null, "detected": {}, "override": {},
-            "disabled": false, "private": true,
+            "disabled": false, "private": true, "users": [],
         }] })
     );
+}
+
+async fn give(router: &Router, cookie: &str, model: &str, users: &[i64]) -> StatusCode {
+    let body = json!({ "model": model, "users": users });
+    send_json(
+        router,
+        http::Method::PUT,
+        "/api/models/access",
+        cookie,
+        body,
+    )
+    .await
+    .0
+}
+
+async fn account_id(router: &Router, admin: &str, username: &str) -> i64 {
+    let summary = get_json(router, "/api/stats/summary", admin).await;
+    let users = summary["users"].as_array().unwrap();
+    let user = users
+        .iter()
+        .find(|user| user["username"] == username)
+        .unwrap();
+    user["id"].as_i64().unwrap()
+}
+
+// An account a private model is given to uses it as an admin does, under both its names and in the list, and is still
+// kept from another private model on the same engine. Every other account stays out, and one it is taken from is out at
+// once.
+#[tokio::test]
+async fn a_private_model_can_be_given_to_accounts() {
+    let router = build_router(test_state().await);
+    let (engine, base_url) = Engine::start().await;
+    engine.lists(json!([{ "id": "secret:latest" }, { "id": "open" }]));
+    engine.generates();
+    let (admin, member, _, member_key) = admin_and_member(&router).await;
+    let other = register(&router, "cleo").await;
+    let other_key = made_key(&router, &other, json!({ "name": "o" })).await;
+    let id = checked_connection(
+        &router,
+        &admin,
+        json!({ "name": "c", "base_url": base_url, "default_model": null }),
+    )
+    .await;
+    patch_model(
+        &router,
+        &admin,
+        json!({ "model": "secret:latest", "private": true }),
+    )
+    .await;
+    let bob = account_id(&router, &admin, "bob").await;
+    let status =
+        async |key: &str, body: Value| ask(&router, key, "/v1/chat/completions", body).await.0;
+
+    // Given under the name without its tag, and the same as given under the other.
+    for name in ["secret", "secret:latest"] {
+        assert_eq!(
+            give(&router, &admin, name, &[bob, bob]).await,
+            StatusCode::OK
+        );
+        assert_eq!(
+            get_json(&router, "/api/models", &admin).await["models"][0]["users"],
+            json!([bob])
+        );
+        assert_eq!(
+            listed_ids(&router, &member_key).await,
+            ["secret:latest", "open"]
+        );
+        assert_eq!(listed_ids(&router, &other_key).await, ["open"]);
+        for body in [
+            json!({ "model": "secret" }),
+            json!({ "model": "secret:latest" }),
+            json!({ "model": "anything" }),
+            json!({ "model": "open", "models": ["secret"] }),
+            json!({}),
+        ] {
+            assert_eq!(status(&member_key, body.clone()).await, StatusCode::OK);
+            assert_eq!(status(&other_key, body).await, StatusCode::FORBIDDEN);
+        }
+        let seen = get_json(&router, "/api/connections", &member).await;
+        assert_eq!(
+            seen["connections"][0]["models"],
+            json!(["secret:latest", "open"])
+        );
+        assert_eq!(give(&router, &admin, name, &[]).await, StatusCode::OK);
+        assert_eq!(listed_ids(&router, &member_key).await, ["open"]);
+        assert_eq!(
+            status(&member_key, json!({ "model": "secret" })).await,
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    // A second private model on the engine is not given with the first, by its own name or by one the engine would
+    // answer with either.
+    engine.lists(json!([{ "id": "secret" }, { "id": "second" }]));
+    check_connection(&router, &admin, id).await;
+    patch_model(
+        &router,
+        &admin,
+        json!({ "model": "second", "private": true }),
+    )
+    .await;
+    give(&router, &admin, "secret", &[bob]).await;
+    assert_eq!(listed_ids(&router, &member_key).await, ["secret"]);
+    for (model, answer) in [
+        ("secret", StatusCode::OK),
+        ("second", StatusCode::FORBIDDEN),
+        ("anything", StatusCode::FORBIDDEN),
+    ] {
+        assert_eq!(
+            status(&member_key, json!({ "model": model })).await,
+            answer,
+            "{model}"
+        );
+    }
+}
+
+// The list is only there while the model is private and the account is, and is changed as a whole or not at all.
+#[tokio::test]
+async fn the_accounts_a_model_is_given_to_go_with_it_and_with_them() {
+    let st = test_state().await;
+    let router = build_router(st.clone());
+    let (admin, member, ..) = admin_and_member(&router).await;
+    let bob = account_id(&router, &admin, "bob").await;
+    // The page tells the admins, who need not be given anything, from the others by this.
+    let summary = get_json(&router, "/api/stats/summary", &admin).await;
+    let roles = [&summary["users"][0]["role"], &summary["users"][1]["role"]];
+    assert_eq!(roles, ["admin", "user"]);
+    let users =
+        async || get_json(&router, "/api/models", &admin).await["models"][0]["users"].clone();
+    let private = |on: bool| json!({ "model": "m", "private": on });
+
+    // A public model has nobody to give it to, and nothing is kept for when it is private.
+    assert_eq!(
+        give(&router, &admin, "m", &[bob]).await,
+        StatusCode::CONFLICT
+    );
+    patch_model(&router, &admin, private(true)).await;
+    assert_eq!(users().await, json!([]));
+
+    assert_eq!(
+        give(&router, &member, "m", &[bob]).await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        give(&router, &admin, " ", &[bob]).await,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(give(&router, &admin, "m", &[bob]).await, StatusCode::OK);
+    // An account that is not there refuses the whole list, and the one before it stands.
+    assert_eq!(
+        give(&router, &admin, "m", &[bob + 100]).await,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(users().await, json!([bob]));
+    // Another change to the model leaves its accounts as they are.
+    patch_model(&router, &admin, json!({ "model": "m", "disabled": true })).await;
+    assert_eq!(users().await, json!([bob]));
+
+    patch_model(&router, &admin, private(false)).await;
+    patch_model(&router, &admin, private(true)).await;
+    assert_eq!(users().await, json!([]), "made public in between");
+
+    // An older version makes a model public without knowing of its accounts, and they do not come back either.
+    give(&router, &admin, "m", &[bob]).await;
+    sqlx::query("UPDATE model_overrides SET private = 0")
+        .execute(&st.pool)
+        .await
+        .unwrap();
+    patch_model(&router, &admin, private(true)).await;
+    assert_eq!(users().await, json!([]), "made public by an older version");
+
+    give(&router, &admin, "m", &[bob]).await;
+    let path = format!("/api/users/{bob}");
+    let (status, _) = send_json(&router, http::Method::DELETE, &path, &admin, json!({})).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(users().await, json!([]), "the account is gone");
+}
+
+// A database from before a private model could be given to anyone keeps it with the admins.
+#[tokio::test]
+async fn a_model_made_private_before_it_could_be_given_stays_with_the_admins() {
+    let url = format!(
+        "sqlite:file:{}?mode=memory&cache=shared",
+        uuid::Uuid::new_v4()
+    );
+    let pool = db::connect(&url, 2).await.unwrap();
+    for statement in [
+        "DROP TABLE model_access",
+        "INSERT INTO model_overrides (model, private) VALUES ('m', 1)",
+        "INSERT INTO connections (name, base_url, models, created_at) \
+         VALUES ('old', 'http://127.0.0.1:1', '[{\"id\":\"m\"}]', '2026-01-01T00:00:00Z')",
+    ] {
+        sqlx::query(statement).execute(&pool).await.unwrap();
+    }
+    let mut st = test_state().await;
+    st.pool = db::connect(&url, 2).await.unwrap();
+    let router = build_router(st);
+    let (admin, _, admin_key, member_key) = admin_and_member(&router).await;
+    assert_eq!(listed_ids(&router, &admin_key).await, ["m"]);
+    assert_eq!(listed_ids(&router, &member_key).await.len(), 0);
+    let bob = account_id(&router, &admin, "bob").await;
+    assert_eq!(give(&router, &admin, "m", &[bob]).await, StatusCode::OK);
+    assert_eq!(listed_ids(&router, &member_key).await, ["m"]);
 }
 
 // The table as it was before a model could be turned off or made private: its values are kept and its models offered.
