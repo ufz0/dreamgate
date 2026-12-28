@@ -170,11 +170,21 @@ async fn detail(st: &State, connection: &Connection, path: &str) -> Option<Value
     response.json().await.ok()
 }
 
-// The values an admin set by hand, by model id. They belong to the model rather than to a connection, so they stand
-// when its connection is removed and made again.
-pub async fn overrides(st: &State) -> Result<HashMap<String, Metadata>, sqlx::Error> {
+// What an admin set about a model, by its id. It belongs to the model rather than to a connection, so it stands when
+// its connection is removed and made again.
+#[derive(Clone, Debug, Default)]
+pub struct Override {
+    pub values: Metadata,
+    // Left out of the model list for everyone. A request that names the model is still sent.
+    pub disabled: bool,
+    // Kept to the accounts of admins, in the list and for every request.
+    pub private: bool,
+}
+
+pub async fn overrides(st: &State) -> Result<HashMap<String, Override>, sqlx::Error> {
     let rows = sqlx::query(
-        "SELECT model, context_length, max_completion_tokens, supported_efforts FROM model_overrides",
+        "SELECT model, context_length, max_completion_tokens, supported_efforts, disabled, private \
+         FROM model_overrides",
     )
     .fetch_all(&st.pool)
     .await?;
@@ -184,13 +194,59 @@ pub async fn overrides(st: &State) -> Result<HashMap<String, Metadata>, sqlx::Er
         .collect())
 }
 
-fn row_to_override(row: &SqliteRow) -> Metadata {
-    Metadata {
-        context_length: row.get::<Option<i64>, _>("context_length"),
-        max_completion_tokens: row.get::<Option<i64>, _>("max_completion_tokens"),
-        supported_efforts: row
-            .get::<Option<String>, _>("supported_efforts")
-            .and_then(|text| serde_json::from_str(&text).ok()),
+fn row_to_override(row: &SqliteRow) -> Override {
+    Override {
+        values: Metadata {
+            context_length: row.get::<Option<i64>, _>("context_length"),
+            max_completion_tokens: row.get::<Option<i64>, _>("max_completion_tokens"),
+            supported_efforts: row
+                .get::<Option<String>, _>("supported_efforts")
+                .and_then(|text| serde_json::from_str(&text).ok()),
+        },
+        disabled: row.get::<i64, _>("disabled") != 0,
+        private: row.get::<i64, _>("private") != 0,
+    }
+}
+
+// The private models an account may not use, which is none for an admin. The role is read with them on every request
+// rather than kept with the key, so an account that stops being an admin loses them at once.
+pub async fn withheld(st: &State, user_id: i64) -> Result<Vec<String>, sqlx::Error> {
+    let rows = sqlx::query(
+        "SELECT model FROM model_overrides WHERE private = 1 \
+         AND NOT EXISTS (SELECT 1 FROM users WHERE id = ? AND role = 'admin')",
+    )
+    .bind(user_id)
+    .fetch_all(&st.pool)
+    .await?;
+    Ok(rows.iter().map(|row| row.get("model")).collect())
+}
+
+pub fn is_withheld(withheld: &[String], model: &str) -> bool {
+    withheld
+        .iter()
+        .any(|private| registry::same_model(private, model))
+}
+
+// Whether a connection may be sent this model for an account these are withheld from. The private name is not the only
+// way to reach a private model: an engine that runs one model answers to any name with it, and to none. So a
+// connection that lists a private model is only sent a name it lists. An answer that is no list does not open it: the
+// last list that was read still counts.
+pub fn refuses(withheld: &[String], connection: &Connection, sent: Option<&str>) -> bool {
+    let mut listed = connection
+        .models
+        .as_ref()
+        .or(connection.last_models.as_ref())
+        .into_iter()
+        .flatten();
+    let lists_private = listed
+        .clone()
+        .any(|listed| is_withheld(withheld, &listed.id));
+    match sent {
+        Some(sent) => {
+            is_withheld(withheld, sent)
+                || (lists_private && !listed.any(|listed| registry::same_model(&listed.id, sent)))
+        }
+        None => lists_private,
     }
 }
 
@@ -198,16 +254,8 @@ fn row_to_override(row: &SqliteRow) -> Metadata {
 // connection gave. Another connection's values are not borrowed when this one does not list the model, because they
 // describe an engine the request does not reach. Either may be kept under the model's `:latest` name, which is only
 // looked for when the name itself is not there.
-pub fn of(
-    connection: Option<&Connection>,
-    model: &str,
-    overrides: &HashMap<String, Metadata>,
-) -> Metadata {
-    let listed = || {
-        connection
-            .into_iter()
-            .flat_map(|connection| connection.models.iter().flatten())
-    };
+pub fn of(connection: &Connection, model: &str, overrides: &HashMap<String, Override>) -> Metadata {
+    let listed = || connection.models.iter().flatten();
     let detected = listed()
         .find(|listed| listed.id == model)
         .or_else(|| listed().find(|listed| registry::same_model(&listed.id, model)))
@@ -219,11 +267,13 @@ pub fn of(
             .find(|(id, _)| registry::same_model(id, model))
             .map(|(_, set)| set)
     });
-    set.cloned().unwrap_or_default().or(&detected)
+    set.map(|set| set.values.clone())
+        .unwrap_or_default()
+        .or(&detected)
 }
 
 // Every model the connections list, with what each connection gave and what is set by hand kept apart, so the page can
-// say which is which. A model with values set that no connection lists now is named as well, without a connection,
+// say which is which. A model with something set that no connection lists now is named as well, without a connection,
 // because it could not be cleared otherwise.
 pub async fn list(AxumState(st): AxumState<State>, caller: Caller) -> Response {
     if caller.role != "admin" {
@@ -241,14 +291,23 @@ pub async fn list(AxumState(st): AxumState<State>, caller: Caller) -> Response {
         Ok(overrides) => overrides,
         Err(err) => return server_error(err),
     };
+    // Told as a request reads it, where a name and its `:latest` are one model.
+    let private: Vec<String> = overrides
+        .iter()
+        .filter(|(_, set)| set.private)
+        .map(|(model, _)| model.clone())
+        .collect();
     let mut models = Vec::new();
     for connection in &connections {
         for listed in connection.models.iter().flatten() {
+            let set = overrides.get(&listed.id).cloned().unwrap_or_default();
             models.push(json!({
                 "model": listed.id,
                 "connection": connection.name,
                 "detected": listed.metadata,
-                "override": overrides.get(&listed.id).cloned().unwrap_or_default(),
+                "override": set.values,
+                "disabled": set.disabled,
+                "private": is_withheld(&private, &listed.id),
             }));
         }
     }
@@ -267,7 +326,9 @@ pub async fn list(AxumState(st): AxumState<State>, caller: Caller) -> Response {
             "model": model,
             "connection": null,
             "detected": {},
-            "override": set,
+            "override": set.values,
+            "disabled": set.disabled,
+            "private": set.private,
         }));
     }
     Json(json!({ "models": models })).into_response()
@@ -324,28 +385,91 @@ pub async fn set(
         }
     }
     let efforts = (!efforts.is_empty()).then(|| json!(efforts).to_string());
-    let nothing_set =
-        body.context_length.is_none() && body.max_completion_tokens.is_none() && efforts.is_none();
-    let written = if nothing_set {
-        sqlx::query("DELETE FROM model_overrides WHERE model = ?")
-            .bind(model)
+    let written = sqlx::query(
+        "INSERT INTO model_overrides (model, context_length, max_completion_tokens, supported_efforts) \
+         VALUES (?, ?, ?, ?) ON CONFLICT (model) DO UPDATE SET context_length = excluded.context_length, \
+         max_completion_tokens = excluded.max_completion_tokens, \
+         supported_efforts = excluded.supported_efforts",
+    )
+    .bind(model)
+    .bind(body.context_length)
+    .bind(body.max_completion_tokens)
+    .bind(efforts)
+    .execute(&st.pool)
+    .await;
+    finish(&st, written).await
+}
+
+#[derive(Deserialize)]
+pub struct SetAccess {
+    pub model: String,
+    pub disabled: Option<bool>,
+    pub private: Option<bool>,
+}
+
+// Turns a model off or on and makes it private or public, each on its own: one left out stays as it is, and so do the
+// values set by hand.
+pub async fn set_access(
+    AxumState(st): AxumState<State>,
+    caller: Caller,
+    Json(body): Json<SetAccess>,
+) -> Response {
+    if caller.role != "admin" {
+        return error(
+            StatusCode::FORBIDDEN,
+            "forbidden",
+            "only an admin can change who a model is offered to",
+        );
+    }
+    let model = body.model.trim();
+    if model.is_empty() {
+        return error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "model is required",
+        );
+    }
+    let written = sqlx::query(
+        "INSERT INTO model_overrides (model, disabled, private) VALUES (?1, COALESCE(?2, 0), COALESCE(?3, 0)) \
+         ON CONFLICT (model) DO UPDATE SET disabled = COALESCE(?2, disabled), private = COALESCE(?3, private)",
+    )
+    .bind(model)
+    .bind(body.disabled)
+    .bind(body.private)
+    .execute(&st.pool)
+    .await;
+    if written.is_err() || body.private != Some(false) {
+        return finish(&st, written).await;
+    }
+    // Either name keeps the model private, so making it public clears the other one too.
+    let name = model.strip_suffix(":latest").unwrap_or(model);
+    let written =
+        sqlx::query("UPDATE model_overrides SET private = 0 WHERE model IN (?1, ?1 || ':latest')")
+            .bind(name)
+            .execute(&st.pool)
+            .await;
+    finish(&st, written).await
+}
+
+// A row that no longer says anything about its model is removed, so a model an admin went back on is one nothing was
+// ever set for.
+async fn finish(
+    st: &State,
+    written: Result<sqlx::sqlite::SqliteQueryResult, sqlx::Error>,
+) -> Response {
+    let cleared = match written {
+        Ok(_) => {
+            sqlx::query(
+                "DELETE FROM model_overrides WHERE context_length IS NULL \
+                 AND max_completion_tokens IS NULL AND supported_efforts IS NULL \
+                 AND disabled = 0 AND private = 0",
+            )
             .execute(&st.pool)
             .await
-    } else {
-        sqlx::query(
-            "INSERT INTO model_overrides (model, context_length, max_completion_tokens, supported_efforts) \
-             VALUES (?, ?, ?, ?) ON CONFLICT (model) DO UPDATE SET context_length = excluded.context_length, \
-             max_completion_tokens = excluded.max_completion_tokens, \
-             supported_efforts = excluded.supported_efforts",
-        )
-        .bind(model)
-        .bind(body.context_length)
-        .bind(body.max_completion_tokens)
-        .bind(efforts)
-        .execute(&st.pool)
-        .await
+        }
+        Err(err) => Err(err),
     };
-    match written {
+    match cleared {
         Ok(_) => Json(json!({ "ok": true })).into_response(),
         Err(err) => server_error(err),
     }

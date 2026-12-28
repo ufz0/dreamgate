@@ -100,7 +100,9 @@ pub const SCHEMA: &[&str] = &[
         model TEXT PRIMARY KEY,
         context_length INTEGER,
         max_completion_tokens INTEGER,
-        supported_efforts TEXT
+        supported_efforts TEXT,
+        disabled INTEGER NOT NULL DEFAULT 0,
+        private INTEGER NOT NULL DEFAULT 0
     )",
 ];
 
@@ -305,6 +307,8 @@ pub async fn migrate(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     add_setup_codes(pool).await?;
     add_key_windows(pool).await?;
     add_connection_kind(pool).await?;
+    add_model_access(pool).await?;
+    add_last_models(pool).await?;
     relax_key_reference(pool).await?;
     for statement in INDEXES {
         sqlx::query(*statement).execute(pool).await?;
@@ -391,6 +395,34 @@ async fn add_key_windows(pool: &SqlitePool) -> Result<(), sqlx::Error> {
             continue;
         }
         let statement = format!("ALTER TABLE api_keys ADD COLUMN {column} INTEGER");
+        sqlx::query(sqlx::AssertSqlSafe(statement.as_str()))
+            .execute(pool)
+            .await?;
+    }
+    Ok(())
+}
+
+// The last model list of a connection that could be read, beside the one its last check gave. A connection written
+// before it was kept starts with none, and gains the list it has at its next check.
+async fn add_last_models(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    if has_column(pool, "connections", "last_models").await? {
+        return Ok(());
+    }
+    sqlx::query("ALTER TABLE connections ADD COLUMN last_models TEXT")
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+// Whether a model is left out of the model list, and whether it is kept to admins. A row written before either could
+// be said keeps its values, and its model stays offered to everyone.
+async fn add_model_access(pool: &SqlitePool) -> Result<(), sqlx::Error> {
+    for column in ["disabled", "private"] {
+        if has_column(pool, "model_overrides", column).await? {
+            continue;
+        }
+        let statement =
+            format!("ALTER TABLE model_overrides ADD COLUMN {column} INTEGER NOT NULL DEFAULT 0");
         sqlx::query(sqlx::AssertSqlSafe(statement.as_str()))
             .execute(pool)
             .await?;

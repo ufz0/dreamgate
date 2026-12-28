@@ -63,7 +63,12 @@ pub fn build_router(st: State) -> Router {
             routing::get(registry::list).post(registry::create),
         )
         .route("/connections/{id}", routing::delete(registry::remove))
-        .route("/models", routing::get(metadata::list).put(metadata::set))
+        .route(
+            "/models",
+            routing::get(metadata::list)
+                .put(metadata::set)
+                .patch(metadata::set_access),
+        )
         .route(
             "/connections/refresh-models",
             routing::post(registry::refresh_models),

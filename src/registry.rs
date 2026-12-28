@@ -32,6 +32,9 @@ pub struct Connection {
     // The models the connection listed at its last check that could read its list. None means no list has been
     // read, which is not the same as a list with nothing in it.
     pub models: Option<Vec<Listed>>,
+    // The last list that could be read, kept when a later answer is not one. Routing does not use it, because what
+    // the connection serves is no longer known, but a private model it named is still kept back by it.
+    pub last_models: Option<Vec<Listed>>,
     pub kind: Kind,
 }
 
@@ -183,6 +186,9 @@ fn row_to_connection(row: &sqlx::sqlite::SqliteRow) -> Connection {
         models: row
             .get::<Option<String>, _>("models")
             .and_then(|text| serde_json::from_str(&text).ok()),
+        last_models: row
+            .get::<Option<String>, _>("last_models")
+            .and_then(|text| serde_json::from_str(&text).ok()),
         // Only the kinds this version knows are written, so another is one a newer version wrote; it is sent the
         // plain OpenAI API, which every kind speaks, rather than refused.
         kind: Kind::parse(&row.get::<String, _>("kind")).unwrap_or(Kind::OpenAi),
@@ -330,7 +336,7 @@ async fn prune_failures(st: &State) {
 pub async fn all(st: &State) -> Result<Vec<Connection>, sqlx::Error> {
     let rows = sqlx::query(
         "SELECT id, name, base_url, api_key, default_model, enabled, priority, health, last_checked_at, \
-         max_concurrent, models, kind FROM connections ORDER BY priority ASC, id ASC",
+         max_concurrent, models, last_models, kind FROM connections ORDER BY priority ASC, id ASC",
     )
     .fetch_all(&st.pool)
     .await?;
@@ -340,7 +346,7 @@ pub async fn all(st: &State) -> Result<Vec<Connection>, sqlx::Error> {
 pub async fn candidates(st: &State, preferred: Option<i64>) -> Vec<Connection> {
     let rows = sqlx::query(
         "SELECT id, name, base_url, api_key, default_model, enabled, priority, health, last_checked_at, \
-         max_concurrent, models, kind FROM connections WHERE enabled = 1 ORDER BY priority ASC, id ASC",
+         max_concurrent, models, last_models, kind FROM connections WHERE enabled = 1 ORDER BY priority ASC, id ASC",
     )
     .fetch_all(&st.pool)
     .await
@@ -442,7 +448,8 @@ pub async fn check(st: &State, connection: &Connection) -> Checked {
         .as_ref()
         .and_then(|models| serde_json::to_string(models).ok());
     let _ = sqlx::query(
-        "UPDATE connections SET health = 'ok', last_checked_at = ?, models = ? WHERE id = ?",
+        "UPDATE connections SET health = 'ok', last_checked_at = ?1, models = ?2, \
+         last_models = COALESCE(?2, models, last_models) WHERE id = ?3",
     )
     .bind(crate::clock::now())
     .bind(models)
@@ -468,7 +475,7 @@ pub struct CreateConnection {
 pub async fn list(AxumState(st): AxumState<State>, caller: Caller) -> Response {
     let rows = sqlx::query(
         "SELECT id, name, base_url, api_key, default_model, enabled, priority, health, last_checked_at, \
-         max_concurrent, models, kind FROM connections ORDER BY priority ASC, id ASC",
+         max_concurrent, models, last_models, kind FROM connections ORDER BY priority ASC, id ASC",
     )
     .fetch_all(&st.pool)
     .await
@@ -477,7 +484,12 @@ pub async fn list(AxumState(st): AxumState<State>, caller: Caller) -> Response {
     // names an internal host and port, and can carry a credential of its own in its query or its
     // user part. The rest of the row is what any signed-in account needs for the gate readout and
     // the model list, and the type, which names the kind of service and nothing about where it is.
+    // A private model is not named to an account that cannot use it, as a default no more than in the list.
     let admin = caller.role == "admin";
+    let withheld = match metadata::withheld(&st, caller.id).await {
+        Ok(withheld) => withheld,
+        Err(err) => return server_error(err),
+    };
     let out: Vec<serde_json::Value> = rows
         .iter()
         .map(|row| {
@@ -493,7 +505,7 @@ pub async fn list(AxumState(st): AxumState<State>, caller: Caller) -> Response {
                 "name": c.name,
                 "base_url": base_url,
                 "api_key": api_key,
-                "default_model": c.default_model,
+                "default_model": c.default_model.filter(|model| !metadata::is_withheld(&withheld, model)),
                 "enabled": c.enabled,
                 "priority": c.priority,
                 "health": c.health,
@@ -504,7 +516,11 @@ pub async fn list(AxumState(st): AxumState<State>, caller: Caller) -> Response {
                 "kind": row.get::<String, _>("kind"),
                 // The ids alone: the page shows how many and which, and the dates are for the model list.
                 "models": c.models.as_ref().map(|models| {
-                    models.iter().map(|listed| listed.id.clone()).collect::<Vec<_>>()
+                    models
+                        .iter()
+                        .map(|listed| listed.id.clone())
+                        .filter(|id| !metadata::is_withheld(&withheld, id))
+                        .collect::<Vec<_>>()
                 }),
             })
         })
@@ -626,7 +642,7 @@ pub async fn health_check(
     }
     let row = sqlx::query(
         "SELECT id, name, base_url, api_key, default_model, enabled, priority, health, last_checked_at, \
-         max_concurrent, models, kind FROM connections WHERE id = ?",
+         max_concurrent, models, last_models, kind FROM connections WHERE id = ?",
     )
     .bind(id)
     .fetch_optional(&st.pool)
@@ -663,7 +679,7 @@ pub async fn refresh_models(AxumState(st): AxumState<State>, caller: Caller) -> 
     }
     let rows = sqlx::query(
         "SELECT id, name, base_url, api_key, default_model, enabled, priority, health, last_checked_at, \
-         max_concurrent, models, kind FROM connections WHERE enabled = 1 ORDER BY priority ASC, id ASC",
+         max_concurrent, models, last_models, kind FROM connections WHERE enabled = 1 ORDER BY priority ASC, id ASC",
     )
     .fetch_all(&st.pool)
     .await
@@ -739,7 +755,7 @@ async fn rounds(st: State) {
     loop {
         let rows = sqlx::query(
             "SELECT id, name, base_url, api_key, default_model, enabled, priority, health, last_checked_at, \
-             max_concurrent, models, kind FROM connections WHERE enabled = 1",
+             max_concurrent, models, last_models, kind FROM connections WHERE enabled = 1",
         )
         .fetch_all(&st.pool)
         .await

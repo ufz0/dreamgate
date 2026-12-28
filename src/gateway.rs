@@ -14,7 +14,7 @@ use sqlx::sqlite::SqliteRow;
 use crate::api::{error, logged, server_error};
 use crate::dialect;
 use crate::limits::Admission;
-use crate::metadata::{self, Metadata};
+use crate::metadata::{self, Override};
 use crate::presence::{self, Active};
 use crate::registry::{self, Connection};
 use crate::reservations::{Ask, Left, Reading, Refusal, Reservation, Window};
@@ -1172,7 +1172,35 @@ async fn admitted_request(
     }
     let wants_stream = endpoint.wants_stream(&body);
     let requested = body.get("model").and_then(Value::as_str);
-    let candidates = order_by_model(endpoint, &key, &candidates, requested);
+    let withheld = match metadata::withheld(&st, key.user_id).await {
+        Ok(withheld) => withheld,
+        Err(err) => return unreadable(err),
+    };
+    // A private model is refused by leaving out the connections that would be sent it, so a request that fails over
+    // cannot reach it either. A request can name more models for the upstream to fall back to, OpenRouter's in
+    // `models` and LiteLLM's in `fallbacks`, and each of those counts the same.
+    let fallbacks: Vec<&str> = ["models", "fallbacks"]
+        .into_iter()
+        .filter_map(|field| body.get(field))
+        .flat_map(texts)
+        .collect();
+    let candidates: Vec<&Connection> = order_by_model(endpoint, &key, &candidates, requested)
+        .into_iter()
+        .filter(|conn| {
+            let sent = resolve_model(endpoint, key.model.as_deref(), conn, requested);
+            !metadata::refuses(&withheld, conn, sent.as_deref())
+                && !fallbacks
+                    .iter()
+                    .any(|name| metadata::refuses(&withheld, conn, Some(name)))
+        })
+        .collect();
+    if candidates.is_empty() {
+        return error(
+            StatusCode::FORBIDDEN,
+            "model_not_allowed",
+            "this request would reach a model this key cannot use; name one that GET /v1/models lists",
+        );
+    }
     // The request is admitted as a whole, before anything is asked of a connection, and the slots are held for
     // as long as it runs. Nothing is queued here: a connection that is full is skipped, so one slow
     // connection cannot hold unrelated requests behind it. Admitting once, at the start, is also what keeps a
@@ -1484,33 +1512,99 @@ async fn admitted_request(
 // Beside it stands what is known of the model a chat request for the id would be sent, which is not always the id
 // itself: a model the key pins, or a connection's default, is sent in place of the one a client names, so the id is
 // then another name for that model and carries its context window rather than its own.
+//
+// A model an admin turned off is left out, and so is a private one unless the key belongs to an admin.
 fn merged_models(
     key: &KeyInfo,
     candidates: &[Connection],
-    overrides: &HashMap<String, Metadata>,
+    overrides: &HashMap<String, Override>,
+    withheld: &[String],
 ) -> Response {
     let mut seen = std::collections::HashSet::new();
     let mut data = Vec::new();
     for conn in candidates.iter().filter(|conn| !conn.down()) {
         for model in conn.models.iter().flatten() {
-            if seen.insert(model.id.as_str()) {
-                let mut entry = json!({ "id": model.id, "object": "model", "owned_by": conn.name });
-                if let Some(created) = model.created {
-                    entry["created"] = json!(created);
-                }
-                let first = order_by_model(Endpoint::Chat, key, candidates, Some(&model.id))
-                    .first()
-                    .copied();
-                let sent = first.and_then(|first| {
-                    resolve_model(Endpoint::Chat, key.model.as_deref(), first, Some(&model.id))
-                });
-                metadata::of(first, sent.as_deref().unwrap_or(&model.id), overrides)
-                    .describe(&mut entry);
-                data.push(entry);
+            if hidden(&model.id, overrides, withheld) || !seen.insert(model.id.as_str()) {
+                continue;
             }
+            let first = order_by_model(Endpoint::Chat, key, candidates, Some(&model.id))
+                .into_iter()
+                .map(|conn| {
+                    let sent =
+                        resolve_model(Endpoint::Chat, key.model.as_deref(), conn, Some(&model.id));
+                    (conn, sent.unwrap_or_else(|| model.id.clone()))
+                })
+                .find(|(conn, sent)| !metadata::refuses(withheld, conn, Some(sent)));
+            // With a private model pinned or as the default everywhere, the id would only ever be refused.
+            let Some((sent_to, sent)) = first else {
+                continue;
+            };
+            let mut entry = json!({ "id": model.id, "object": "model", "owned_by": conn.name });
+            if let Some(created) = model.created {
+                entry["created"] = json!(created);
+            }
+            metadata::of(sent_to, &sent, overrides).describe(&mut entry);
+            data.push(entry);
         }
     }
     Json(json!({ "object": "list", "data": data })).into_response()
+}
+
+fn hidden(model: &str, overrides: &HashMap<String, Override>, withheld: &[String]) -> bool {
+    overrides.get(model).is_some_and(|set| set.disabled) || metadata::is_withheld(withheld, model)
+}
+
+// A list asked of an upstream, without the models that are hidden. It is passed on as it came when nothing is hidden. It
+// is asked for because its shape may be another than OpenAI's, so the ones servers use are read: the list itself, or one
+// under `data` or `models`, of names or of entries that carry one. An answer in none of them could name a hidden
+// model, so an empty list is given in its place.
+fn without_hidden(
+    bytes: Bytes,
+    overrides: &HashMap<String, Override>,
+    withheld: &[String],
+) -> Bytes {
+    if withheld.is_empty() && !overrides.values().any(|set| set.disabled) {
+        return bytes;
+    }
+    let mut answer: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+    let lists: Vec<&mut Vec<Value>> = match &mut answer {
+        Value::Array(list) => vec![list],
+        Value::Object(fields) => fields
+            .iter_mut()
+            .filter(|(name, _)| *name == "data" || *name == "models")
+            .filter_map(|(_, value)| value.as_array_mut())
+            .collect(),
+        _ => Vec::new(),
+    };
+    if lists.is_empty() {
+        return Bytes::from(json!({ "object": "list", "data": [] }).to_string());
+    }
+    for list in lists {
+        list.retain(|entry| {
+            let names = [
+                Some(entry),
+                entry.get("id"),
+                entry.get("name"),
+                entry.get("model"),
+            ];
+            !names
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .any(|name| hidden(name, overrides, withheld))
+        });
+    }
+    Bytes::from(answer.to_string())
+}
+
+// Every text in a value, however deep it stands.
+fn texts(value: &Value) -> Vec<&str> {
+    match value {
+        Value::String(text) => vec![text],
+        Value::Array(values) => values.iter().flat_map(texts).collect(),
+        Value::Object(fields) => fields.values().flat_map(texts).collect(),
+        _ => Vec::new(),
+    }
 }
 
 // Under the five seconds an OpenCode client's discovery waits for the list, so it reads why there is none.
@@ -1552,16 +1646,22 @@ pub async fn list_models(AxumState(st): AxumState<State>, headers: HeaderMap) ->
             "no enabled connection is available for this key",
         );
     };
+    let overrides = match metadata::overrides(&st).await {
+        Ok(overrides) => overrides,
+        Err(err) => return server_error(err),
+    };
+    let withheld = match metadata::withheld(&st, key.user_id).await {
+        Ok(withheld) => withheld,
+        Err(err) => return unreadable(err),
+    };
     if candidates.iter().any(|conn| conn.models.is_some()) {
-        return match metadata::overrides(&st).await {
-            Ok(overrides) => merged_models(&key, &candidates, &overrides),
-            Err(err) => server_error(err),
-        };
+        return merged_models(&key, &candidates, &overrides, &withheld);
     }
     // No list has been read yet, before the first round of checks or from upstreams whose list is not in the
     // OpenAI shape, so the first connection is asked for its own.
-    // Its answer is passed on as it came. A client waits for the list before it can offer a model at all, so an
-    // engine that does not answer is given up on well before the deadline of a request that generates.
+    // Its answer is passed on as it came, but for the models that are hidden. A client waits for the list before it
+    // can offer a model at all, so an engine that does not answer is given up on well before the deadline of a
+    // request that generates.
     let result = registry::authorized(
         st.http.get(registry::endpoint(&conn.base_url, "models")),
         &conn,
@@ -1594,7 +1694,12 @@ pub async fn list_models(AxumState(st): AxumState<State>, headers: HeaderMap) ->
                 header::CONTENT_TYPE,
                 HeaderValue::from_static("application/json"),
             );
-            *out.body_mut() = Body::from(bytes);
+            // An error of the upstream's is no list, and says what went wrong.
+            *out.body_mut() = Body::from(if status.is_success() {
+                without_hidden(bytes, &overrides, &withheld)
+            } else {
+                bytes
+            });
             out.into_response()
         }
         // As on the completion path, the connection is named and its address is not.

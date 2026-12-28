@@ -213,7 +213,6 @@ main {
 .view h2 { margin: 28px 0 10px; font-size: 14px; font-weight: 600; }
 .view h3 { margin: 0 0 6px; font-size: 14px; font-weight: 600; }
 
-.lede { max-width: 68ch; color: var(--text-muted); margin: 0 0 20px; }
 .note { max-width: 68ch; color: var(--text-muted); font-size: 13px; }
 
 /* The gate, drawn as the path itself */

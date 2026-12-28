@@ -29,7 +29,9 @@ keys and left empty, so a key written before it does not expire, the `daily_toke
 `monthly_token_cap` columns are added to keys and left empty, so a key written before them has
 neither limit, a `kind` column is added to connections with `openai` as its value, so a connection
 made before it is sent what it was sent before, the `model_overrides` table is added empty, so every
-model is described by what its engine says until an admin sets something, and existing accounts keep
+model is described by what its engine says until an admin sets something, that table's `disabled` and
+`private` columns are added off, so every model stays offered to everyone, a `last_models` column is
+added to connections empty and filled from their next check on, and existing accounts keep
 their limits and are enabled by default. A connection row with no `max_concurrent` keeps its meaning: it never stated a
 capability, so the default applies to it, which is not the same as a capability of one. An account
 with no setup code keeps its meaning too where it has a password, which it signs in with as before;
@@ -393,10 +395,11 @@ after the first of them that is, so a provider going down takes its own models o
 and when every connection is marked down the list is empty. What is left out is only what is offered — a
 request for a model the list leaves out still reaches a connection marked down, which is tried after the ones
 that are not. When no connection's list has been read yet, the list is asked of the first connection in the
-order, without falling over to the next, and passed on as it came; that connection is given 4 seconds, or the
-request deadline when it is shorter, because a client waits for the list before it can offer a model. A list read
-only by a connection marked down counts as one that has been read, so the answer is then the empty list rather
-than a list asked of a connection whose own was never read.
+order, without falling over to the next, and passed on as it came but for the models hidden below (as an empty
+list when some are hidden and it is in no shape they could be found in); that connection is given 4 seconds, or
+the request deadline when it is shorter, because a client waits for the list before it can
+offer a model. A list read only by a connection marked down counts as one that has been read, so the answer is then
+the empty list rather than a list asked of a connection whose own was never read.
 
 A model in the merged list also says what is known about it, in the fields OpenRouter uses, which is where a
 client such as OpenCode reads them:
@@ -422,8 +425,8 @@ that reads the list, every 30 seconds:
 - From `/props` of a llama.cpp server that runs one model: the levels its chat template takes, and the context
   window when the list had none. A llama.cpp router is not asked, because its `/props` describes no model and
   asking about one could load it, so the levels of its models are unknown. llama.cpp states no output limit.
-- From `/health` of a Strata whose list has no context window for any model: `max_context`, which is one slot's, for the model
-  it says it is running.
+- From `/health` of a Strata whose list has no context window for any model: `max_context`, which is one slot's,
+  for the model it says it is running.
 
 An admin can set any of the three by hand for a model, on the Connections page or with `PUT /api/models`
 (`model`, `context_length`, `max_completion_tokens`, `supported_efforts`; the three are set together, and one left
@@ -435,7 +438,25 @@ The values are the ones of the model a chat request for that id would be sent, o
 to first; when that connection does not list the model, another connection's values are not told in its place,
 because the request does not go there. A key that pins a model, or a connection with a default model, sends that
 one whatever the client names, so every id is then another name for it and is described as it. Which ids are
-listed does not depend on this.
+listed does not depend on this, except where a private model (below) is the one sent.
+
+An admin can also hide a model, on the Connections page or with `PATCH /api/models` (`model`, and `disabled`,
+`private` or both; one left out stays as it is). Both belong to the model's id, on every connection that lists it:
+
+- A **disabled** model is left out of `GET /v1/models` for every key, an admin's included. That is all it does: a
+  request that names it is still sent.
+- A **private** model can only be used with a key of an admin's account. For any other key it is left out of the
+  list, and a request that would be sent it is answered 403 `model_not_allowed` before any connection is asked,
+  whether the client named it, the key pins it, a connection has it as its default, or it stands among the
+  fallbacks in OpenRouter's `models` or LiteLLM's `fallbacks`. `name` and `name:latest` are the same model here.
+  An engine that runs
+  one model answers to any name with it, so for these keys a connection that lists a private model is only sent
+  the other models it lists, and a request that names something else, or nothing, goes to the next connection or
+  is refused. What a connection serves is known from the last list that could be read, so one whose list was never
+  read is only kept from the private names. A model that picks among others on the upstream's side, as
+  `openrouter/auto` does, can pick a private one, so make it private as well. An id is not listed when every chat
+  request for it would be refused, because the key pins a private model or a connection's default is one. The
+  account's role is read with every request.
 
 The list is answered from what the last check stored and waits for no engine. An engine that stops answering keeps
 the values it gave last, and they come back with its models when it is up again.
@@ -461,8 +482,8 @@ For OpenCode with the `opencode-models-discovery` plugin, `modelInfoFormat` has 
 
 A level picked there arrives as `reasoning_effort` and is passed on unchanged, except to a `mistral` connection,
 whose schema has no such field. The plugin reads the output limit only beside a context window, and fills in 32000,
-or the context window when that is smaller, when there is none, which OpenCode then sends as the most the model may generate; set the value by hand
-where that is too low.
+or the context window when that is smaller, when there is none, which OpenCode then sends as the most the model
+may generate; set the value by hand where that is too low.
 
 A recorded row also carries what the engine said about the request itself, when it said anything:
 the part of the prompt served from its cache, and how long reading the prompt took against how long
@@ -684,7 +705,7 @@ URL hash (`#/overview`, `#/activity`, `#/keys`, `#/connections`, `#/connect`, `#
 - **Activity** — the recorded requests, newest first, with each one's date and time in UTC, its input and
   output tokens, latency and status, fifty to a page with older pages loaded on request, plus usage by model
   for the eight models with the most tokens, input and output together, each split into the two: every
-  account's for an admin, and otherwise this account's own. The page says which. The requests can be narrowed
+  account's for an admin, and otherwise this account's own. The requests can be narrowed
   by key, account (for an admin), connection, model, outcome — answered, or an error status — and whole days
   in UTC, both included; while a filter is set, a row that arrives is not put at the top, because it may not
   match. While none is set, rows that arrive go on top and the view keeps the newest 500, or, once "Load
@@ -738,9 +759,10 @@ URL hash (`#/overview`, `#/activity`, `#/keys`, `#/connections`, `#/connect`, `#
   several connections has a row for each, and a connection whose list is unknown is not shown as an empty list.
   Each row also has the model's context window, output limit and reasoning levels, "unknown" where nobody gave
   one, and **Edit** sets them by hand: a value set there says so, with what the engine says beside it when it says
-  anything, and emptying a field goes back to the detected one. A model with values set that no connection lists
-  any more keeps a row, so they can be cleared. The page reads this from `GET /api/models`, which is admin-only
-  like the rest of the page.
+  anything, and emptying a field goes back to the detected one. **Disable** takes the model out of the model
+  list, and its row reads dimmer until it is enabled again; **Make private** keeps it to admins, and its row says
+  so. A model with anything set that no connection lists any more keeps a row, so it can be cleared. The page reads
+  this from `GET /api/models`, which is admin-only like the rest of the page.
   The round reads those lists every 30 seconds, and **Refresh model lists** asks for that read now instead of
   waiting for the next round, saying what each
   check read: how many models its list named, that the connection is down, or that it answered and no list
@@ -770,7 +792,9 @@ URL hash (`#/overview`, `#/activity`, `#/keys`, `#/connections`, `#/connect`, `#
   the request had already gone on. Admin-only, like the per-account figures, and that rule is on the routes as
   well as on the page. The key a connection carries is returned to an admin alone, and so is its address;
   every signed-in account still sees the connection itself — its name, health, priority, default model and the
-  ids its last list named — because the gate readout and the model list need it, and its type, which names the
+  ids its last list named, without the private ones, here or as the default, for an account that is not an admin
+  — because the gate readout
+  and the model list need it, and its type, which names the
   kind of service and nothing about where it is; a key holder reads the ids of the connections that are turned
   on from `/v1/models` as well. The table names a connection's type when it is OpenCode Go or Mistral; picking
   OpenCode Go in the form fills in its address when the field is empty, and a Mistral connection's address is
@@ -824,12 +848,11 @@ stream in flight has got — the input and what it has generated so far, each by
 given when nothing is reported until the upstream has reported that count itself — and
 `/api/live` sends that to a page at most four times a second, and only when what that page would be sent has
 changed, however many streams are running. The two generated figures at the top of the Overview include it,
-and their notes say how much of the figure is still being generated and, while it is the gateway's count,
-that it is an estimate until the upstream reports it, and the recorded row stays one when the upstream never
-does; the live traffic feed shows each stream as a row marked
-live, above the recorded rows and within the same twelve, its input and its output tokens each marked with a ~
-while that count is the gateway's estimate, because an upstream can report the input before what it generated.
-The other figures, the charts and the support panel move when the row is recorded.
+and their notes say how much of the figure is still being generated, marked with a ~ while it is the gateway's
+estimate, and the recorded row stays one when the upstream never reports the count; the live traffic feed shows
+each stream as a row marked live, above the recorded rows and within the same twelve, its input and its output
+tokens each marked with a ~ while that count is the gateway's estimate, because an upstream can report the input
+before what it generated. The other figures, the charts and the support panel move when the row is recorded.
 
 When the request finishes, the stream leaves the list in the same step that sends its row, so a page goes
 from one to the other in one repaint: the figure neither dips while the row is written nor counts the two
@@ -1021,7 +1044,13 @@ give, nothing made up where an engine states nothing or a 0, a value set by hand
 is cleared, only an admin setting one and a mistake in it refused, an id sent as a key's pin or a connection's
 default described as that model, the values following the list each key is given, an engine that stops answering
 keeping its values and not holding the list, a list asked of an engine that hangs given up on, the overrides added
-to a database written before them with its stored lists still read, the activity history paged by row with each page
+to a database written before them with its stored lists still read, a disabled model left out of the list for
+everyone and still answered, a private one used by admins alone — by its name with and without `:latest`, a name
+the connection does not list, no name, a pin, a default and a fallback, at each endpoint, with nothing refused
+reaching the engine, no failover to it, none opened by a check whose answer is no list, and an account that
+stops being an admin losing it — a list passed on from
+a connection hiding the same models, both set by an admin alone and added off to a table written before them,
+the activity history paged by row with each page
 naming the next, narrowed by key, account, model, outcome and whole UTC days, a member's history being
 its own and another account's refused, a filter that cannot be read refused, the CSV export carrying
 every matching row across the pages it is read in with empty cells for what nothing reported, quoting
