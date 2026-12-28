@@ -101,6 +101,8 @@ const state = {
   modelNote: '',
   sandboxKey: null,
   sandboxModel: null,
+  // The AbortController of the answer the Sandbox is waiting for, or null when it waits for none.
+  answering: null,
 };
 
 const VIEWS = ['overview', 'activity', 'keys', 'connections', 'connect', 'sandbox', 'accounts'];
@@ -1476,7 +1478,13 @@ function renderConnectSnippet() {
 // Sandbox. Chat through the same gateway a client uses, so the key is sent as the Bearer
 // token and the request is counted like any other. The conversation itself stays in this page.
 
+// Counts the reads of the list, so one that comes back after another was started, or after its account signed out, is
+// not taken for the list of the key that is picked now.
+let modelReads = 0;
+
 async function loadModels() {
+  modelReads += 1;
+  const read = modelReads;
   const key = state.sandboxKey || state.keys[0]?.key;
   state.models = [];
   state.modelNote = '';
@@ -1484,7 +1492,10 @@ async function loadModels() {
     state.modelNote = 'Create a key first.';
     return;
   }
-  ({ models: state.models, note: state.modelNote } = await readModels(key));
+  const list = await readModels(key);
+  if (read !== modelReads) return;
+  state.models = list.models;
+  state.modelNote = list.note;
 }
 
 // The models a key is served, read as a client reads them. The Sandbox and the Connect view both go through
@@ -1520,7 +1531,17 @@ function renderSandbox() {
   note.hidden = !state.modelNote;
 
   renderTranscript();
-  $('chat-send').disabled = !state.sandboxKey || !state.sandboxModel;
+  renderChatButtons();
+}
+
+// The view is drawn again with every live event, an answer that is still arriving included, so both buttons follow
+// from the state rather than being switched where an answer starts and ends.
+function renderChatButtons() {
+  // Stop is disabled as the answer ends, by its own click or by itself, and would take the focus with it, so that goes
+  // on to where the next message is typed.
+  if (!state.answering && document.activeElement === $('chat-stop')) $('chat-form').elements.message.focus();
+  $('chat-send').disabled = Boolean(state.answering) || !state.sandboxKey || !state.sandboxModel;
+  $('chat-stop').disabled = !state.answering;
 }
 
 // A turn is the speaker line, then the reasoning the model streamed as its own section, then the
@@ -1530,7 +1551,7 @@ function turnHtml(turn) {
   const reasoning = turn.role === 'assistant'
     ? `<div class="reasoning"${turn.reasoning ? '' : ' hidden'}><span class="label">Reasoning</span><p>${esc(turn.reasoning || '')}</p></div>`
     : '';
-  return `<li class="turn ${turn.role}"><span class="who">${name}</span>${reasoning}<p class="answer">${esc(turn.content)}</p></li>`;
+  return `<li class="turn ${turn.role}"><span class="who">${name}</span>${reasoning}<p class="answer">${esc(turn.content)}</p>${turn.stopped ? '<span class="stopped">Stopped.</span>' : ''}</li>`;
 }
 
 function renderTranscript() {
@@ -1550,13 +1571,20 @@ async function sendChat(text) {
     return;
   }
   state.chat.push({ role: 'user', content: text });
+  // Taken before the turn that waits for the answer is added: an engine can refuse an empty assistant message, or go
+  // on from it as if it had begun to answer. An answer stopped before it said anything is left out for the same
+  // reason, and its question with it, because some chat templates refuse two user messages in a row.
+  const messages = state.chat
+    .filter((turn, index) => turn.content && (turn.role !== 'user' || state.chat[index + 1]?.content !== ''))
+    .map(({ role, content }) => ({ role, content }));
   const turn = { role: 'assistant', content: '', reasoning: '', model };
   state.chat.push(turn);
 
   // Read the stream the way a client would: complete SSE lines, keeping the answer as it
   // arrives. A non-streaming answer still works because the body falls back to JSON. The last
-  // turn is this one, so it is looked up again on each paint rather than held.
+  // turn is this one, so it is looked up again on each paint rather than held, unless the chat was cleared.
   const paint = () => {
+    if (state.chat.at(-1) !== turn) return;
     const row = $('transcript').lastElementChild;
     if (!row) return;
     const section = row.querySelector('.reasoning');
@@ -1567,14 +1595,17 @@ async function sendChat(text) {
     const answer = row.querySelector('.answer');
     if (answer) answer.textContent = turn.content;
   };
+  const answering = new AbortController();
+  state.answering = answering;
   renderTranscript();
-  $('chat-send').disabled = true;
+  renderChatButtons();
   try {
     const response = await fetch('/v1/chat/completions', {
       method: 'POST',
       credentials: 'same-origin',
+      signal: answering.signal,
       headers: { authorization: `Bearer ${key}`, 'content-type': 'application/json' },
-      body: JSON.stringify({ model, stream: true, messages: state.chat.map(({ role, content }) => ({ role, content })) }),
+      body: JSON.stringify({ model, stream: true, messages }),
     });
     if (!response.ok) {
       const body = await response.json().catch(() => ({}));
@@ -1623,11 +1654,27 @@ async function sendChat(text) {
     }
     if (!turn.content && !turn.reasoning) turn.content = 'The answer came back empty.';
   } catch (err) {
-    turn.content = String(err?.message || 'The request failed.');
-    console.error(err);
+    if (answering.signal.aborted) {
+      // What had arrived is kept. That it was stopped is said beside it, not in it, because the content goes back
+      // to the model with the next message.
+      turn.stopped = true;
+    } else {
+      turn.content = String(err?.message || 'The request failed.');
+      console.error(err);
+    }
   }
-  paint();
-  $('chat-send').disabled = false;
+  // After a clear the next answer can already be on its way, and it is that one the buttons are for.
+  if (state.answering === answering) state.answering = null;
+  if (turn.stopped) renderTranscript();
+  else paint();
+  renderChatButtons();
+}
+
+// Closing the request is all it takes: the gateway lets go of the engine when its client leaves.
+function stopAnswer() {
+  state.answering?.abort();
+  state.answering = null;
+  renderChatButtons();
 }
 
 // Accounts. The view is admin-only, so the limit control is always editable here.
@@ -2008,6 +2055,14 @@ $('sign-out').addEventListener('click', async () => {
   state.progress = { shares: [], streams: [] };
   names.clear();
   resetActivity();
+  // Nor is the Sandbox: what was said and typed there, an answer still arriving, and the models the old key was served.
+  stopAnswer();
+  state.chat = [];
+  modelReads += 1;
+  state.models = [];
+  state.modelNote = '';
+  $('chat-form').reset();
+  renderTranscript();
   // A message from the session that ended, such as a refused export, is not for whoever signs in next.
   notice('');
   showAuth();
@@ -2146,16 +2201,19 @@ $('chat-form').addEventListener('submit', async (event) => {
   event.preventDefault();
   const form = event.target;
   const text = (Object.fromEntries(new FormData(form)).message || '').trim();
-  if (!text) return;
+  if (!text || state.answering) return;
   form.reset();
   await sendChat(text);
 });
+
+$('chat-stop').addEventListener('click', stopAnswer);
 
 // The conversation is only in this page, so clearing it needs no confirmation until there is
 // something to lose.
 $('chat-clear').addEventListener('click', () => {
   if (!state.chat.length) return;
   confirmAction('Clear chat', 'Clear this conversation?', 'Clear', () => {
+    stopAnswer();
     state.chat = [];
     renderTranscript();
   });

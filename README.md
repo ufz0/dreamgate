@@ -592,8 +592,9 @@ a cap of its own now: a connection that cannot be made should be given up on in 
 inference is allowed to take. The health check round keeps the fixed ten seconds it had before this change,
 because a health check is not a generation.
 
-A client that goes away mid-stream is dropped, and the drop reaches the upstream: the stream task ends, the
-connection to the backend is released, and the slots the request held are given back. The row for that request
+A client that goes away mid-stream is dropped, and the drop reaches the upstream at once, also while the upstream
+is quiet, as it is while it reads a long prompt: the stream task ends, the connection to the backend is released,
+and the slots the request held are given back. That is not a failure of the connection. The row for that request
 is still written, with what the upstream had reported up to the point it stopped.
 
 Bcrypt is the one genuinely CPU-bound thing in the request path — a cost-10 hash takes tens of milliseconds,
@@ -824,10 +825,13 @@ URL hash (`#/overview`, `#/activity`, `#/keys`, `#/connections`, `#/connect`, `#
   picked. When the list could not be read or is empty and the key pins nothing, the menu says there is no model
   available, gives the reason, and the request keeps `<model>` for the client to fill in; a list that failed is
   read again when the view is opened again.
-- **Sandbox** — chat with any model a connection serves, through the same gateway the clients
-  use, so the request is recorded like any other. Pick a key and a model from the gateway's
-  model list; the answer streams in as it arrives and the conversation stays in this page. A
-  model that sends reasoning gets it as a separate section above the answer.
+- **Sandbox** — chat with any model a connection serves, through the same gateway the clients use, so the request
+  is recorded like any other. Pick a key and a model from the gateway's model list; the answer streams in as it
+  arrives and the conversation stays in this page until it is cleared or the account signs out. A model that
+  sends reasoning gets it as a separate section above the answer. **Stop** ends an answer that is still arriving
+  by closing its request, and the engine stops with it; clearing the chat and signing out do the same. The text
+  that had arrived stays, marked as stopped, and goes along with the next message. An answer stopped before any
+  text is not sent along, and neither is its question.
 - **Accounts** — per-account totals split into input and output tokens, beside what the account used
   today in output tokens, which is what the daily limit counts, and everything an admin
   can do to an account: the daily token limit, a new username, a new password, a new setup code, disable,
@@ -1159,7 +1163,8 @@ requests it is working on at once, and check that requests are answered at the s
 another: ten, fifty and a hundred at once, twenty streams at once, a slow connection not holding requests that
 go elsewhere, a connection at its limit answering at once instead of queueing and giving its slot back to the
 next batch, a connection admitted by the capability it states rather than by the default, the gateway as a whole
-answering 503 when it is full, a stream holding its slot until it ends, and a client that leaves mid-stream.
+answering 503 when it is full, a stream holding its slot until it ends, and a client that leaves mid-stream,
+while chunks arrive and while the engine is quiet.
 The key and account limits are tested at once in the same way: twenty requests sent together on a key limited
 to two a minute admit two and refuse eighteen, and after a restart a row from the minute before leaves room for
 one; a key cap of one token admits one of ten sent together because the first one's input is held while it

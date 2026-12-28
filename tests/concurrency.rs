@@ -661,6 +661,51 @@ async fn a_client_that_goes_away_mid_stream_stops_the_upstream_and_is_still_reco
     );
 }
 
+// An engine that has sent its head and nothing yet, as while it reads a long prompt, is let go when the client leaves
+// and not at the end of the silence. It did nothing wrong, so it is not written down as a connection that stalled.
+#[tokio::test]
+async fn a_client_that_goes_away_while_the_engine_is_quiet_stops_it_at_once() {
+    // Both the silence and the stall window are far longer than the test waits, so neither can be what ends it.
+    let mock = Mock::new(0, 0).quiet(60_000);
+    let limits = test_time_limits(64, 1, Duration::from_secs(60), Duration::from_secs(60));
+    let st = test_state(limits, 4).await;
+    let base_url = mock_upstream(&mock).await;
+    seed(&st, "ada", &base_url, "dreamgate_test", None).await;
+    let router = build_router(st.clone());
+
+    let response = gateway_call(&router, "dreamgate_test", 7, true).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    drop(response.into_body());
+    for _ in 0..200 {
+        if mock.cut_short() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(mock.cut_short(), "the engine was kept at work");
+
+    let rows = wait_for_rows(&st.pool, 1).await;
+    assert_eq!(rows[0]["model"], "m7");
+    assert_eq!(rows[0]["estimated"], true);
+    // The slot, the only one, is given back after the failures are written, so once it is back there are none to come.
+    let mut admitted = StatusCode::TOO_MANY_REQUESTS;
+    for _ in 0..100 {
+        admitted = gateway_call(&router, "dreamgate_test", 8, false)
+            .await
+            .status();
+        if admitted == StatusCode::OK {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(admitted, StatusCode::OK, "the stream still held its slot");
+    let failures = sqlx::query("SELECT kind FROM connection_failures")
+        .fetch_all(&st.pool)
+        .await
+        .unwrap();
+    assert_eq!(failures.len(), 0);
+}
+
 // A stream holds its slots for as long as it runs, not until the handler returned, and gives them back when
 // it ends — including when it ends because the client went away. One slot is what makes this visible: a
 // request that arrives while the stream is open is answered at once rather than queued, and the next request
@@ -686,8 +731,8 @@ async fn a_stream_holds_its_slot_until_it_ends_and_then_gives_it_back() {
         "a request was queued behind the stream instead of being answered at once"
     );
 
-    // Leaving the stream here is the client disconnecting. The slot is given back in the stream task after
-    // its next read, so this is polled rather than asserted at once; a gateway that never released a permit
+    // Leaving the stream here is the client disconnecting. The slot is given back in the stream task, so
+    // this is polled rather than asserted at once; a gateway that never released a permit
     // would answer every request like this one.
     drop(running.into_body());
     let mut admitted = StatusCode::TOO_MANY_REQUESTS;

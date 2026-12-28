@@ -313,6 +313,8 @@ main {
   overflow-wrap: anywhere;
 }
 
+.transcript .stopped { display: block; margin-top: 4px; font-size: 13px; color: var(--text-muted); }
+
 .transcript .empty { color: var(--text-muted); font-size: 13px; }
 
 /* A reasoning section is the model's own working, not its answer, so it reads quieter and
@@ -488,6 +490,7 @@ button[type="submit"] {
 }
 
 button[type="submit"]:hover { background: var(--accent-hover); border-color: var(--accent-hover); }
+button[type="submit"]:disabled { background: var(--accent); border-color: var(--accent); color: var(--accent-contrast); opacity: .5; cursor: default; }
 
 /* A row, so a glyph sits beside its label on the same centre line instead of on the text baseline. */
 button.ghost {
@@ -527,6 +530,7 @@ button.secondary {
 }
 
 button.secondary:hover { background: var(--bg-hover); }
+button.secondary:disabled { background: none; color: var(--text-muted); cursor: default; }
 
 /* Helper text under a field */
 
