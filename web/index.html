@@ -274,11 +274,11 @@
         <h2>Models by connection</h2>
         <div class="table">
           <table id="connection-models">
-            <thead><tr><th>Model</th><th>Connection</th></tr></thead>
+            <thead><tr><th>Model</th><th>Connection</th><th>Context window</th><th>Max output</th><th>Reasoning levels</th><th><span class="visually-hidden">Actions</span></th></tr></thead>
             <tbody id="connection-models-body"></tbody>
           </table>
         </div>
-        <p class="note">Each row is a model in a connection's last readable list. A model listed by more than one connection appears once for each connection; connections whose list is unknown are marked above.</p>
+        <p class="note">Each row is a model in a connection's last readable list. A model listed by more than one connection appears once for each connection; connections whose list is unknown are marked above. The last three columns are what <code>GET /v1/models</code> tells a client: read from the engine, or set by hand, which counts first and applies to the model on every connection. A value nobody gave is left out there. When a key pins a model or a connection has a default model, every model a client names is sent as that one and described as it.</p>
       </section>
 
       <section class="view" data-view="connect" hidden>
@@ -371,6 +371,25 @@
   <div class="actions">
     <button type="button" class="link" id="setup-code-close">Done</button>
   </div>
+</dialog>
+
+<dialog id="metadata">
+  <form id="metadata-form">
+    <h2 id="metadata-title">Model details</h2>
+    <p>A value set here is told to clients in place of the detected one. Leave a field empty to use what the engine says.</p>
+    <label class="field">Context window<input name="context_length" type="number" min="1" step="1"></label>
+    <label class="field">Max output tokens<input name="max_completion_tokens" type="number" min="1" step="1"></label>
+    <div class="field">
+      <label for="metadata-efforts">Reasoning levels</label>
+      <p class="help" id="metadata-efforts-help">Separated by commas: none, minimal, low, medium, high, xhigh, max.</p>
+      <input id="metadata-efforts" name="supported_efforts" aria-describedby="metadata-efforts-help">
+    </div>
+    <p class="notice error" id="metadata-error" role="alert" hidden></p>
+    <div class="actions">
+      <button type="button" class="link" id="metadata-cancel">Cancel</button>
+      <button type="submit">Save</button>
+    </div>
+  </form>
 </dialog>
 
 <dialog id="confirm">

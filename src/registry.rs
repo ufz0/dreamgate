@@ -12,6 +12,7 @@ use tokio::task::JoinSet;
 
 use crate::api::{error, server_error};
 use crate::auth::Caller;
+use crate::metadata::{self, Metadata};
 use crate::state::State;
 
 #[derive(Clone)]
@@ -109,12 +110,16 @@ pub fn authorized(
 }
 
 // A model as a connection listed it: its id, and the time it was made when the upstream gave one, which the
-// merged model list passes on rather than leave out a field a typed client requires or make one up.
+// merged model list passes on rather than leave out a field a typed client requires or make one up. What the
+// connection said about the model is kept beside it, so the model list is answered from the last check and never
+// waits for an engine; a list stored before that was kept reads as nothing known.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Listed {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created: Option<i64>,
+    #[serde(flatten)]
+    pub metadata: Metadata,
 }
 
 impl Connection {
@@ -149,8 +154,7 @@ pub fn same_model(listed: &str, asked: &str) -> bool {
 // The models in an OpenAI-shaped list. A body in any other shape, or with an entry that has no id to read, is not
 // a list of nothing or of some of its models but one that was not read, so it gives none: a list read in part
 // would move a connection back for the models it left out.
-fn listed_models(body: &[u8]) -> Option<Vec<Listed>> {
-    let body: Value = serde_json::from_slice(body).ok()?;
+fn listed_models(body: &Value) -> Option<Vec<Listed>> {
     body.get("data")?
         .as_array()?
         .iter()
@@ -158,6 +162,7 @@ fn listed_models(body: &[u8]) -> Option<Vec<Listed>> {
             Some(Listed {
                 id: entry.get("id")?.as_str()?.to_string(),
                 created: entry.get("created").and_then(Value::as_i64),
+                metadata: Metadata::from_entry(entry),
             })
         })
         .collect()
@@ -321,6 +326,17 @@ async fn prune_failures(st: &State) {
     }
 }
 
+// Every connection, the ones that are turned off included, in the order the page lists them.
+pub async fn all(st: &State) -> Result<Vec<Connection>, sqlx::Error> {
+    let rows = sqlx::query(
+        "SELECT id, name, base_url, api_key, default_model, enabled, priority, health, last_checked_at, \
+         max_concurrent, models, kind FROM connections ORDER BY priority ASC, id ASC",
+    )
+    .fetch_all(&st.pool)
+    .await?;
+    Ok(rows.iter().map(row_to_connection).collect())
+}
+
 pub async fn candidates(st: &State, preferred: Option<i64>) -> Vec<Connection> {
     let rows = sqlx::query(
         "SELECT id, name, base_url, api_key, default_model, enabled, priority, health, last_checked_at, \
@@ -417,7 +433,11 @@ pub async fn check(st: &State, connection: &Connection) -> Checked {
             listed: None,
         };
     };
-    let listed = listed_models(&body);
+    let body: Value = serde_json::from_slice(&body).unwrap_or_default();
+    let mut listed = listed_models(&body);
+    if let Some(listed) = &mut listed {
+        metadata::complete(st, connection, &body, listed).await;
+    }
     let models = listed
         .as_ref()
         .and_then(|models| serde_json::to_string(models).ok());

@@ -8888,3 +8888,646 @@ async fn a_validation_error_that_is_not_about_roles_is_not_retried() {
         1
     );
 }
+
+// An engine that answers its model list, `/props` and `/health` with whatever the test sets, so each engine's own
+// shape can be checked and changed while the gateway runs. A path with nothing set answers 404, and one set to
+// `HANGS` never answers. The paths it was asked are kept, with their query.
+#[derive(Clone, Default)]
+struct Engine {
+    answers: Arc<std::sync::Mutex<std::collections::HashMap<&'static str, Value>>>,
+    asked: Arc<std::sync::Mutex<Vec<String>>>,
+}
+
+const HANGS: &str = "hangs";
+
+impl Engine {
+    async fn start() -> (Engine, String) {
+        let engine = Engine::default();
+        let answering = engine.clone();
+        let app = Router::new().fallback(move |uri: http::Uri| {
+            let engine = answering.clone();
+            async move {
+                engine.asked.lock().unwrap().push(uri.to_string());
+                let answer = engine.answers.lock().unwrap().get(uri.path()).cloned();
+                match answer {
+                    Some(answer) if answer == HANGS => std::future::pending().await,
+                    Some(answer) => Json(answer).into_response(),
+                    None => StatusCode::NOT_FOUND.into_response(),
+                }
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (engine, format!("http://{addr}"))
+    }
+
+    fn answer(&self, path: &'static str, body: Value) {
+        self.answers.lock().unwrap().insert(path, body);
+    }
+
+    fn lists(&self, models: Value) {
+        self.answer("/v1/models", json!({ "object": "list", "data": models }));
+    }
+}
+
+async fn checked_connection(router: &Router, cookie: &str, connection: Value) -> i64 {
+    let (status, made) = post_json(router, "/api/connections", cookie, connection).await;
+    assert_eq!(status, StatusCode::OK, "{made}");
+    let id = made["id"].as_i64().unwrap();
+    check_connection(router, cookie, id).await;
+    id
+}
+
+async fn check_connection(router: &Router, cookie: &str, id: i64) {
+    let (status, checked) = post_json(
+        router,
+        &format!("/api/connections/{id}/check"),
+        cookie,
+        json!({}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{checked}");
+}
+
+async fn made_key(router: &Router, cookie: &str, key: Value) -> String {
+    let (status, made) = post_json(router, "/api/keys", cookie, key).await;
+    assert_eq!(status, StatusCode::OK, "{made}");
+    made["key"].as_str().unwrap().to_string()
+}
+
+async fn listed_for(router: &Router, key: &str) -> Vec<Value> {
+    let response = models_call(router, key).await;
+    assert_eq!(response.status(), StatusCode::OK);
+    json_body(response).await["data"]
+        .as_array()
+        .unwrap()
+        .clone()
+}
+
+async fn put_metadata(router: &Router, cookie: &str, body: Value) -> (StatusCode, Value) {
+    send_json(router, http::Method::PUT, "/api/models", cookie, body).await
+}
+
+// A llama.cpp server as `tools/server` answers: `meta.n_ctx` is one slot's share, `n_ctx_train` is what the model was
+// trained for, and the reasoning levels of the chat template are at `/props`, which is at the root whether or not
+// the connection's address ends in `/v1`. It states no output limit, so none is told.
+fn llama_entry(id: &str) -> Value {
+    json!({
+        "id": id, "object": "model", "created": 7, "owned_by": "llamacpp",
+        "meta": { "n_ctx": 65536, "n_ctx_train": 262144 },
+    })
+}
+
+fn llama_props() -> Value {
+    json!({
+        "default_generation_settings": { "n_ctx": 65536, "params": { "n_predict": -1 } },
+        "total_slots": 4,
+        "chat_template_caps": { "reasoning_effort_levels": ["low", "medium", "high"] },
+    })
+}
+
+#[tokio::test]
+async fn a_llama_cpp_server_gives_one_slots_context_and_its_reasoning_levels() {
+    let router = build_router(test_state().await);
+    let (engine, base_url) = Engine::start().await;
+    engine.lists(json!([llama_entry("qwen")]));
+    engine.answer("/props", llama_props());
+    let cookie = register(&router, "ada").await;
+    checked_connection(
+        &router,
+        &cookie,
+        json!({ "name": "llama", "base_url": format!("{base_url}/v1/") }),
+    )
+    .await;
+    let key = made_key(&router, &cookie, json!({ "name": "k" })).await;
+    assert_eq!(
+        listed_for(&router, &key).await,
+        [json!({
+            "id": "qwen", "object": "model", "created": 7, "owned_by": "llama",
+            "context_length": 65536,
+            "reasoning": { "supported_efforts": ["low", "medium", "high"] },
+        })]
+    );
+}
+
+// A router lists several models with a context each and answers `/props` for itself alone, with a context of 0. Asking
+// it about one model by name could load that model, so it is never asked, and a model whose context it does not
+// know is listed without one.
+#[tokio::test]
+async fn a_llama_cpp_router_gives_each_models_context_and_is_not_asked_to_load_one() {
+    let router = build_router(test_state().await);
+    let (engine, base_url) = Engine::start().await;
+    engine.lists(json!([
+        { "id": "a", "owned_by": "llamacpp", "context_length": 32768, "meta": { "n_ctx": 0 } },
+        { "id": "b", "owned_by": "llamacpp" },
+    ]));
+    engine.answer(
+        "/props",
+        json!({ "role": "router", "default_generation_settings": { "params": {}, "n_ctx": 0 } }),
+    );
+    let cookie = register(&router, "ada").await;
+    let id = checked_connection(
+        &router,
+        &cookie,
+        json!({ "name": "router", "base_url": base_url }),
+    )
+    .await;
+    let key = made_key(&router, &cookie, json!({ "name": "k" })).await;
+    let expected = [
+        json!({ "id": "a", "object": "model", "owned_by": "router", "context_length": 32768 }),
+        json!({ "id": "b", "object": "model", "owned_by": "router" }),
+    ];
+    assert_eq!(listed_for(&router, &key).await, expected);
+    assert_eq!(*engine.asked.lock().unwrap(), ["/v1/models"]);
+
+    // One with a single model does answer `/props`, about itself, and nothing in that is taken for the model's.
+    engine.lists(json!([{ "id": "b", "owned_by": "llamacpp" }]));
+    check_connection(&router, &cookie, id).await;
+    assert_eq!(listed_for(&router, &key).await, expected[1..]);
+    assert!(
+        engine
+            .asked
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|path| !path.contains('?'))
+    );
+}
+
+// The two shapes Strata has been seen in. The first is what a running one answered: a list with no context, and
+// `/health` with the context of one slot beside the number of slots, which it is not divided by. The second is what
+// its published server sends, with everything in the list, so nothing else is asked.
+#[tokio::test]
+async fn a_strata_gives_the_context_of_one_slot() {
+    let router = build_router(test_state().await);
+    let cookie = register(&router, "ada").await;
+    let key = made_key(&router, &cookie, json!({ "name": "k" })).await;
+    let (engine, base_url) = Engine::start().await;
+    engine.lists(json!([
+        { "id": "mistral-5-nano", "object": "model", "created": 1, "owned_by": "strata-nemochonk" },
+        { "id": "other", "object": "model", "created": 1, "owned_by": "strata-nemochonk" },
+    ]));
+    engine.answer(
+        "/health",
+        json!({ "status": "ok", "slots": 4, "max_context": 524288, "model": "mistral-5-nano", "service": "strata" }),
+    );
+    let id = checked_connection(
+        &router,
+        &cookie,
+        json!({ "name": "strata", "base_url": base_url }),
+    )
+    .await;
+    let listed = listed_for(&router, &key).await;
+    assert_eq!(listed[0]["context_length"], 524288);
+    assert_eq!(listed[0].get("top_provider"), None);
+    assert_eq!(listed[0].get("reasoning"), None);
+    assert_eq!(
+        listed[1].get("context_length"),
+        None,
+        "the health answer names the model it is about"
+    );
+
+    engine.lists(json!([{
+        "id": "mistral-5-nano", "owned_by": "strata", "max_model_len": 131072, "context_length": 131072,
+        "limit": { "context": 131072, "output": 32768 }, "meta": { "n_ctx": 131072 },
+    }]));
+    engine.asked.lock().unwrap().clear();
+    check_connection(&router, &cookie, id).await;
+    let listed = listed_for(&router, &key).await;
+    assert_eq!(listed[0]["context_length"], 131072);
+    assert_eq!(
+        listed[0]["top_provider"],
+        json!({ "max_completion_tokens": 32768 })
+    );
+    assert_eq!(*engine.asked.lock().unwrap(), ["/v1/models"]);
+}
+
+// Servers that say it in their list are read there: Basalt's levels, OpenRouter's output limit and vLLM's name for the
+// context. An upstream that says nothing, or says it with a zero, a text or an empty list, is listed as before, and
+// one that is none of the engines known to have more is asked for its list alone.
+#[tokio::test]
+async fn a_list_is_read_for_what_it_states_and_nothing_is_made_up() {
+    let router = build_router(test_state().await);
+    let (engine, base_url) = Engine::start().await;
+    engine.lists(json!([
+        { "id": "basalt", "context_length": 8192, "meta": { "n_ctx": 8192 },
+          "reasoning": { "supported_efforts": ["high", "low", "none"], "default_effort": "high" } },
+        { "id": "openrouter", "context_length": 1048576, "top_provider": { "max_completion_tokens": 65536 } },
+        { "id": "vllm", "max_model_len": 4096 },
+        { "id": "silent" },
+        { "id": "malformed", "context_length": 0, "max_model_len": "4096", "meta": null, "limit": { "output": -1 },
+          "top_provider": { "max_completion_tokens": null }, "reasoning": { "supported_efforts": [] } },
+        { "id": "trained", "meta": { "n_ctx_train": 262144 } },
+    ]));
+    let cookie = register(&router, "ada").await;
+    checked_connection(
+        &router,
+        &cookie,
+        json!({ "name": "mixed", "base_url": base_url }),
+    )
+    .await;
+    let key = made_key(&router, &cookie, json!({ "name": "k" })).await;
+    let bare = |id: &str| json!({ "id": id, "object": "model", "owned_by": "mixed" });
+    let mut basalt = bare("basalt");
+    basalt["context_length"] = json!(8192);
+    basalt["reasoning"] = json!({ "supported_efforts": ["high", "low", "none"] });
+    let mut openrouter = bare("openrouter");
+    openrouter["context_length"] = json!(1048576);
+    openrouter["top_provider"] = json!({ "max_completion_tokens": 65536 });
+    let mut vllm = bare("vllm");
+    vllm["context_length"] = json!(4096);
+    assert_eq!(
+        listed_for(&router, &key).await,
+        [
+            basalt,
+            openrouter,
+            vllm,
+            bare("silent"),
+            bare("malformed"),
+            bare("trained")
+        ]
+    );
+    assert_eq!(*engine.asked.lock().unwrap(), ["/v1/models"]);
+}
+
+// Each value set by hand stands in front of the detected one on its own, a check does not take it away, and clearing it
+// gives the detected one back. What the page reads keeps the two apart, and names a model no connection lists any
+// more while something is set for it.
+#[tokio::test]
+async fn a_value_set_by_hand_beats_the_detected_one_until_it_is_cleared() {
+    let st = test_state().await;
+    let router = build_router(st.clone());
+    let (engine, base_url) = Engine::start().await;
+    engine.lists(json!([llama_entry("org/qwen")]));
+    engine.answer("/props", llama_props());
+    let cookie = register(&router, "ada").await;
+    let id = checked_connection(
+        &router,
+        &cookie,
+        json!({ "name": "llama", "base_url": base_url }),
+    )
+    .await;
+    let key = made_key(&router, &cookie, json!({ "name": "k" })).await;
+
+    let (status, _) = put_metadata(
+        &router,
+        &cookie,
+        json!({ "model": "org/qwen", "max_completion_tokens": 8192, "supported_efforts": [" High ", "max", "high"] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    check_connection(&router, &cookie, id).await;
+    let listed = listed_for(&router, &key).await;
+    assert_eq!(listed[0]["context_length"], 65536, "not set, so detected");
+    assert_eq!(
+        listed[0]["top_provider"],
+        json!({ "max_completion_tokens": 8192 })
+    );
+    assert_eq!(
+        listed[0]["reasoning"],
+        json!({ "supported_efforts": ["high", "max"] })
+    );
+
+    let (status, _) = put_metadata(
+        &router,
+        &cookie,
+        json!({ "model": "org/qwen", "context_length": 1000 }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let listed = listed_for(&router, &key).await;
+    assert_eq!(listed[0]["context_length"], 1000);
+    assert_eq!(listed[0].get("top_provider"), None);
+    assert_eq!(
+        listed[0]["reasoning"],
+        json!({ "supported_efforts": ["low", "medium", "high"] })
+    );
+    assert_eq!(
+        get_json(&router, "/api/models", &cookie).await,
+        json!({ "models": [{
+            "model": "org/qwen", "connection": "llama",
+            "detected": { "context_length": 65536, "supported_efforts": ["low", "medium", "high"] },
+            "override": { "context_length": 1000 },
+        }] })
+    );
+
+    engine.lists(json!([]));
+    check_connection(&router, &cookie, id).await;
+    assert_eq!(
+        get_json(&router, "/api/models", &cookie).await,
+        json!({ "models": [{
+            "model": "org/qwen", "connection": null, "detected": {}, "override": { "context_length": 1000 },
+        }] })
+    );
+    engine.lists(json!([llama_entry("org/qwen")]));
+    check_connection(&router, &cookie, id).await;
+
+    let (status, _) = put_metadata(&router, &cookie, json!({ "model": "org/qwen" })).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(listed_for(&router, &key).await[0]["context_length"], 65536);
+    let left = sqlx::query("SELECT COUNT(*) AS n FROM model_overrides")
+        .fetch_one(&st.pool)
+        .await
+        .unwrap()
+        .get::<i64, _>("n");
+    assert_eq!(left, 0, "a model with nothing set keeps no row");
+}
+
+#[tokio::test]
+async fn only_an_admin_sets_a_models_values_and_a_mistake_in_them_is_refused() {
+    let router = build_router(test_state().await);
+    let cookie = register(&router, "ada").await;
+    open_registration(&router, &cookie).await;
+    no_approval(&router, &cookie).await;
+    let member = register(&router, "bob").await;
+    let set = json!({ "model": "m", "context_length": 5 });
+    assert_eq!(
+        put_metadata(&router, &member, set).await.0,
+        StatusCode::FORBIDDEN
+    );
+    let read = get_json(&router, "/api/models", &member).await;
+    assert_eq!(read["error"]["type"], "forbidden");
+    for body in [
+        json!({ "model": " ", "context_length": 5 }),
+        json!({ "model": "m", "context_length": 0 }),
+        json!({ "model": "m", "max_completion_tokens": -1 }),
+        json!({ "model": "m", "supported_efforts": ["medum"] }),
+    ] {
+        let (status, _) = put_metadata(&router, &cookie, body.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    }
+    assert_eq!(
+        get_json(&router, "/api/models", &cookie).await,
+        json!({ "models": [] })
+    );
+}
+
+// An id is another name for a model when the gateway sends that model in its place: one the key pins, or the default of
+// the connection the request reaches. It is described as the model that answers, what is set by hand for that
+// model included, and Ollama's name without its tag finds the model as well.
+#[tokio::test]
+async fn an_id_sent_as_another_model_is_described_as_that_model() {
+    let router = build_router(test_state().await);
+    let (engine, base_url) = Engine::start().await;
+    engine.lists(json!([
+        { "id": "alias", "context_length": 1 },
+        { "id": "target:latest", "context_length": 2, "limit": { "output": 20 } },
+    ]));
+    let (other, other_url) = Engine::start().await;
+    other.lists(json!([{ "id": "pinned", "context_length": 3 }]));
+    let cookie = register(&router, "ada").await;
+    checked_connection(
+        &router,
+        &cookie,
+        json!({ "name": "defaulted", "base_url": base_url, "default_model": "target" }),
+    )
+    .await;
+    checked_connection(
+        &router,
+        &cookie,
+        json!({ "name": "other", "base_url": other_url, "priority": 1 }),
+    )
+    .await;
+    put_metadata(
+        &router,
+        &cookie,
+        json!({ "model": "target:latest", "max_completion_tokens": 10 }),
+    )
+    .await;
+
+    let key = made_key(&router, &cookie, json!({ "name": "k" })).await;
+    let listed = listed_for(&router, &key).await;
+    assert_eq!(listed[0]["id"], "alias");
+    assert_eq!(listed[0]["context_length"], 2);
+    assert_eq!(
+        listed[0]["top_provider"],
+        json!({ "max_completion_tokens": 10 })
+    );
+    assert_eq!(listed[1]["context_length"], 2);
+
+    // A pinned model is served by the other connection, which is where a request for any id goes.
+    let pinned = made_key(&router, &cookie, json!({ "name": "p", "model": "pinned" })).await;
+    let listed = listed_for(&router, &pinned).await;
+    assert_eq!(listed.len(), 3, "the ids offered are the same ones");
+    for model in &listed {
+        assert_eq!(model["context_length"], 3, "{model}");
+        assert_eq!(model.get("top_provider"), None, "{model}");
+    }
+
+    // A pin no connection lists is a model nothing is known about, which is said by leaving the values out.
+    let unknown = made_key(
+        &router,
+        &cookie,
+        json!({ "name": "u", "model": "unheard-of" }),
+    )
+    .await;
+    for model in listed_for(&router, &unknown).await {
+        assert_eq!(model.get("context_length"), None, "{model}");
+    }
+}
+
+// `name` and `name:latest` find each other, but a list that has both means two models.
+#[tokio::test]
+async fn a_model_listed_beside_its_latest_name_is_described_as_itself() {
+    let router = build_router(test_state().await);
+    let (engine, base_url) = Engine::start().await;
+    engine.lists(json!([
+        { "id": "q:latest", "context_length": 1 },
+        { "id": "q", "context_length": 2 },
+    ]));
+    let cookie = register(&router, "ada").await;
+    checked_connection(
+        &router,
+        &cookie,
+        json!({ "name": "c", "base_url": base_url }),
+    )
+    .await;
+    let key = made_key(&router, &cookie, json!({ "name": "k" })).await;
+    let listed = listed_for(&router, &key).await;
+    assert_eq!(listed[0]["context_length"], 1);
+    assert_eq!(listed[1]["context_length"], 2);
+}
+
+// What a key is offered is decided as it was before: the order and the owner follow the key's own connection, a model
+// only a connection marked down lists is left out, and a key that is turned off is refused. The values are the ones of
+// the connection the key's request goes to first, and none where that one does not list the model.
+#[tokio::test]
+async fn the_values_follow_the_list_each_key_is_given() {
+    let st = test_state().await;
+    let router = build_router(st.clone());
+    let cookie = register(&router, "ada").await;
+    let mut ids = Vec::new();
+    for (name, context) in [("first", 100), ("second", 200), ("third", 300)] {
+        let (engine, base_url) = Engine::start().await;
+        engine.lists(json!([
+            { "id": "shared", "context_length": context },
+            { "id": format!("only-{name}"), "context_length": context },
+        ]));
+        ids.push(
+            checked_connection(
+                &router,
+                &cookie,
+                json!({ "name": name, "base_url": base_url }),
+            )
+            .await,
+        );
+    }
+    mark_health(&st.pool, &json!({ "id": ids[2] }), "down").await;
+    let offered = |listed: Vec<Value>| -> Vec<(String, String, Option<i64>)> {
+        listed
+            .iter()
+            .map(|model| {
+                (
+                    model["id"].as_str().unwrap().to_string(),
+                    model["owned_by"].as_str().unwrap().to_string(),
+                    model.get("context_length").and_then(Value::as_i64),
+                )
+            })
+            .collect()
+    };
+    let entry =
+        |id: &str, owner: &str, context: Option<i64>| (id.to_string(), owner.to_string(), context);
+    let free = made_key(&router, &cookie, json!({ "name": "free" })).await;
+    assert_eq!(
+        offered(listed_for(&router, &free).await),
+        [
+            entry("shared", "first", Some(100)),
+            entry("only-first", "first", Some(100)),
+            entry("only-second", "second", Some(200)),
+        ]
+    );
+    let bound = made_key(
+        &router,
+        &cookie,
+        json!({ "name": "bound", "connection_id": ids[1] }),
+    )
+    .await;
+    let listed = offered(listed_for(&router, &bound).await);
+    assert_eq!(listed[0], entry("shared", "second", Some(200)));
+    assert_eq!(listed[1], entry("only-second", "second", Some(200)));
+    // The key's own connection is asked first and does not list this one, so the first engine's context is not told.
+    assert_eq!(listed[2], entry("only-first", "first", None));
+    let pinned = made_key(
+        &router,
+        &cookie,
+        json!({ "name": "pinned", "connection_id": ids[1], "model": "only-first" }),
+    )
+    .await;
+    for (id, _, context) in offered(listed_for(&router, &pinned).await) {
+        assert_eq!(context, None, "{id}");
+    }
+
+    sqlx::query("UPDATE api_keys SET enabled = 0 WHERE key = ?")
+        .bind(&bound)
+        .execute(&st.pool)
+        .await
+        .unwrap();
+    assert_eq!(
+        models_call(&router, &bound).await.status(),
+        StatusCode::FORBIDDEN
+    );
+}
+
+// The list is answered from the last check, so an engine that stops answering neither delays it nor takes the values
+// with it. Only the part that did not come is kept: a value the engine now states is the one told.
+#[tokio::test]
+async fn an_engine_that_stops_answering_keeps_its_values_and_does_not_hold_the_list() {
+    let router = build_router(test_state().await);
+    let (engine, base_url) = Engine::start().await;
+    engine.lists(json!([llama_entry("qwen")]));
+    engine.answer("/props", llama_props());
+    let cookie = register(&router, "ada").await;
+    let id = checked_connection(
+        &router,
+        &cookie,
+        json!({ "name": "llama", "base_url": base_url }),
+    )
+    .await;
+    let key = made_key(&router, &cookie, json!({ "name": "k" })).await;
+
+    engine.answer("/props", json!(HANGS));
+    let mut entry = llama_entry("qwen");
+    entry["meta"]["n_ctx"] = json!(16384);
+    engine.lists(json!([entry]));
+    check_connection(&router, &cookie, id).await;
+    engine.answer("/v1/models", json!(HANGS));
+    let started = Instant::now();
+    let listed = listed_for(&router, &key).await;
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(listed[0]["context_length"], 16384);
+    assert_eq!(
+        listed[0]["reasoning"],
+        json!({ "supported_efforts": ["low", "medium", "high"] })
+    );
+
+    // Once it answers again, a level list that is gone is gone.
+    engine.lists(json!([llama_entry("qwen")]));
+    engine.answer("/props", json!({ "chat_template_caps": {} }));
+    check_connection(&router, &cookie, id).await;
+    let listed = listed_for(&router, &key).await;
+    assert_eq!(listed[0]["context_length"], 65536);
+    assert_eq!(listed[0].get("reasoning"), None);
+}
+
+// Before any list has been read the first connection is asked for its own, and one that never answers is given up on
+// before a client's discovery is.
+#[tokio::test]
+async fn a_list_asked_of_an_engine_that_hangs_is_given_up_on_soon() {
+    let router = build_router(test_state().await);
+    let (engine, base_url) = Engine::start().await;
+    engine.answer("/v1/models", json!(HANGS));
+    let cookie = register(&router, "ada").await;
+    post_json(
+        &router,
+        "/api/connections",
+        &cookie,
+        json!({ "name": "stuck", "base_url": base_url }),
+    )
+    .await;
+    let key = made_key(&router, &cookie, json!({ "name": "k" })).await;
+    let started = Instant::now();
+    assert_eq!(
+        models_call(&router, &key).await.status(),
+        StatusCode::BAD_GATEWAY
+    );
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+// A database written before the values were kept gains the table on start, and a list stored before then, with ids and
+// dates alone, still reads as a list.
+#[tokio::test]
+async fn a_database_written_before_model_metadata_keeps_its_lists() {
+    let url = format!(
+        "sqlite:file:{}?mode=memory&cache=shared",
+        uuid::Uuid::new_v4()
+    );
+    let pool = db::connect(&url, 2).await.unwrap();
+    sqlx::query("DROP TABLE model_overrides")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query(
+        "INSERT INTO connections (name, base_url, models, created_at) \
+         VALUES ('old', 'http://127.0.0.1:1', '[{\"id\":\"m\",\"created\":5}]', '2026-01-01T00:00:00Z')",
+    )
+    .execute(&pool)
+    .await
+    .unwrap();
+    let mut st = test_state().await;
+    st.pool = db::connect(&url, 2).await.unwrap();
+    let router = build_router(st);
+    let cookie = register(&router, "ada").await;
+    let key = made_key(&router, &cookie, json!({ "name": "k" })).await;
+    assert_eq!(
+        listed_for(&router, &key).await,
+        [json!({ "id": "m", "object": "model", "owned_by": "old", "created": 5 })]
+    );
+    put_metadata(
+        &router,
+        &cookie,
+        json!({ "model": "m", "context_length": 9 }),
+    )
+    .await;
+    assert_eq!(listed_for(&router, &key).await[0]["context_length"], 9);
+}
