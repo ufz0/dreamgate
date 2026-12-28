@@ -658,12 +658,12 @@ function renderGate() {
   $('gate-health').innerHTML = conn ? healthChip(conn.health) : '';
 
   if (!last) {
-    $('gate-read').textContent = 'Nothing has crossed the gate yet.';
+    $('gate-read').textContent = 'No requests yet.';
     return;
   }
   $('gate-read').innerHTML = [
     'last request',
-    `<b>${esc(last.created_at.slice(11, 19))}</b>`,
+    `<b>${esc(last.created_at.slice(11, 19))}</b> UTC`,
     esc(last.model || 'no model'),
     `${rowTokens(last, last.prompt_tokens)} input and ${rowTokens(last, last.completion_tokens)} output tokens`,
     `<span class="${last.status >= 400 ? 'danger' : ''}">${esc(last.status)}</span>`,
@@ -679,7 +679,7 @@ function renderGate() {
 function renderReadout() {
   const own = state.progress.streams.filter((s) => s.user_id === state.me.id);
   const shares = state.progress.shares;
-  renderPair(['generated-tokens', 'global-generated-note', 'global-input-tokens', 'global-input-note'], state.summary.global, 'every account and key', {
+  renderPair(['generated-tokens', 'global-generated-note', 'global-input-tokens', 'global-input-note'], state.summary.global, 'every account', {
     tokens: shares.reduce((sum, s) => sum + num(s.completion_tokens), 0),
     estimated: shares.some((s) => s.estimated),
   });
@@ -691,35 +691,29 @@ function renderReadout() {
 }
 
 // The cached part of the input is only a note when an engine reported it. Nothing is invented here:
-// a row that reported no cache is stored as unknown, so a zero cache across the whole instance reads
-// as "no engine reported a cache hit", not as a cache that never hit. The notes open with the scope,
-// because the two pairs show the same figures for a different set of requests.
+// a row that reported no cache is stored as unknown, so when no row reported one the note says nothing
+// of a cache rather than showing one that never hit. The notes open with the scope, because the two
+// pairs show the same figures for a different set of requests.
 // What a stream still running has generated counts toward the generated figure as it arrives, so the
 // number moves with the answer. The note says how much of the figure is still in flight and, while the
-// gateway is counting it rather than the upstream, that it is an estimate until the upstream reports it.
+// gateway is counting it rather than the upstream, marks it with the ~ every estimate has.
 // Recording the request does not end that: an upstream that never reports is recorded as the estimate.
 function renderPair([generatedId, generatedNoteId, inputId, inputNoteId], totals, scope, inflight) {
   const t = totals || {};
   $(generatedId).textContent = nf.format(num(t.completion_tokens) + inflight.tokens);
-  const running = inflight.estimated ? 'still being generated, estimated by the gateway until the upstream reports it' : 'still being generated';
   $(generatedNoteId).textContent = inflight.tokens
-    ? `what the models generated for ${scope}, including ${nf.format(inflight.tokens)} ${running}`
-    : `what the models generated for ${scope}`;
+    ? `${scope} · ${inflight.estimated ? '~' : ''}${nf.format(inflight.tokens)} still being generated`
+    : scope;
   $(inputId).textContent = nf.format(num(t.prompt_tokens));
-  const note = $(inputNoteId);
-  if (num(t.cached_reported)) {
-    note.textContent = `what ${scope} sent in, of which ${nf.format(num(t.cached_tokens))} came from the prompt cache`;
-  } else {
-    note.textContent = `what ${scope} sent in. No engine reported a prompt cache hit.`;
-  }
+  $(inputNoteId).textContent = num(t.cached_reported) ? `${scope} · ${nf.format(num(t.cached_tokens))} from the prompt cache` : scope;
 }
 
 function renderSupport(t) {
   const rows = [
     ['Requests', nf.format(t.requests || 0)],
-    ['Requests today', nf.format(t.today_requests || 0)],
+    ['Requests today (UTC)', nf.format(t.today_requests || 0)],
     [
-      'Tokens today (input + output)',
+      'Tokens today (UTC, input + output)',
       `${nf.format(t.today_tokens || 0)} — ${nf.format(t.today_prompt_tokens || 0)} input, ${nf.format(t.today_completion_tokens || 0)} output`,
     ],
     ['Average latency', `${nf.format(t.avg_latency_ms || 0)} ms`],
@@ -758,7 +752,7 @@ function renderPresence() {
 
 function renderCharts() {
   const anyTraffic = state.hours.some((b) => b.requests > 0);
-  $('chart-hourly').innerHTML = anyTraffic ? areaChart(state.hours) : empty('Nothing measured yet. Send a request through the gateway and it appears here.');
+  $('chart-hourly').innerHTML = anyTraffic ? areaChart(state.hours) : empty('No requests in the last 24 hours.');
   $('chart-daily').innerHTML = state.days.some((b) => b.requests > 0) ? barChart(state.days) : empty('No requests in the last 14 days.');
 }
 
@@ -817,7 +811,7 @@ function renderFeed(arrived) {
   $('feed').innerHTML =
     streams.length || state.events.length
       ? streams.map(streamRow).join('') + recorded
-      : empty('No requests yet. Create a key and send one, and the row lands here as it happens.');
+      : empty('No requests yet.');
 }
 
 // Activity
@@ -939,16 +933,13 @@ function renderActivityFilters() {
 }
 
 // The rows and the models are an admin's for every account and anyone else's for their own, the same scope the
-// live stream keeps, so the lede says which.
+// live stream keeps.
 function renderActivity() {
   if (!state.me) return;
   const admin = state.me.role === 'admin';
-  $('activity-lede').textContent = `${
-    admin ? 'The requests that crossed the gate from every account' : 'The requests this account sent through the gate'
-  }, newest first, with what each cost${activityFiltered() ? ', narrowed by the filters below' : '. New rows arrive as they happen'}. Times are UTC.`;
   if (document.activeElement?.closest?.('#activity-filters') == null) renderActivityFilters();
   $('activity-older').hidden = !state.activity.next;
-  const columns = ['Time', 'Key', admin ? 'Account' : null, 'Model', 'Input tokens', 'Output tokens', 'Latency', 'Status'].filter(Boolean);
+  const columns = ['Time (UTC)', 'Key', admin ? 'Account' : null, 'Model', 'Input tokens', 'Output tokens', 'Latency', 'Status'].filter(Boolean);
   $('activity-head').innerHTML = `<tr>${columns.map((c) => `<th>${esc(c)}</th>`).join('')}</tr>`;
 
   const rows = state.activity.rows;
@@ -969,7 +960,7 @@ function renderActivity() {
         )
         .join('')
     : `<tr><td colspan="${columns.length}">${
-        activityFiltered() ? 'No request matches these filters.' : 'No requests recorded yet. Send one through the gateway and it appears here.'
+        activityFiltered() ? 'No request matches these filters.' : 'No requests yet.'
       }</td></tr>`;
 
   $('models-body').innerHTML = state.summary.models.length
@@ -979,7 +970,7 @@ function renderActivity() {
             `<tr><td><span class="clamp">${esc(model.model)}</span></td><td class="num">${nf.format(model.requests)}</td><td class="num">${nf.format(model.prompt_tokens)}</td><td class="num">${nf.format(model.completion_tokens)}</td></tr>`,
         )
         .join('')
-    : `<tr><td colspan="4">No model has been used yet. Add a connection, then send a request with a key.</td></tr>`;
+    : `<tr><td colspan="4">No requests yet.</td></tr>`;
 }
 
 // Keys
@@ -1068,7 +1059,7 @@ function renderKeys() {
   $('other-keys-field').hidden = !admin;
   $('keys-body').innerHTML = state.keys.length
     ? state.keys.map((key) => keyRow(key, false)).join('')
-    : `<tr><td colspan="8">No key yet. Create one above, then use it as the Bearer token, or as x-api-key, against /v1/chat/completions.</td></tr>`;
+    : `<tr><td colspan="8">No keys yet.</td></tr>`;
 
   renderMenu($('connection-menu'), 'connection', connectionOptions(), $('connection-menu').dataset.value || '', 'Connection');
   if (!admin) return;
@@ -1081,7 +1072,7 @@ function renderKeys() {
   const hasOthers = state.otherKeys.length > 0;
   $('key-owner-menu').hidden = !hasOthers;
   $('other-keys-note').hidden = hasOthers;
-  $('other-keys-note').textContent = hasOthers ? '' : 'No key belongs to another account yet.';
+  $('other-keys-note').textContent = hasOthers ? '' : 'No other account has a key.';
   if (hasOthers) renderMenu($('key-owner-menu'), 'key-owner', options, state.keyOwner, 'Keys from other accounts');
 
   const rows = state.otherKeys.filter((key) => state.keyOwner && (state.keyOwner === 'all' || key.owner === state.keyOwner));
@@ -1118,7 +1109,7 @@ function renderConnections() {
           </tr>`,
         )
         .join('')
-    : `<tr><td colspan="7">No connection yet. Add one above. Any endpoint that speaks the OpenAI API works, including llama.cpp, Ollama and vLLM.</td></tr>`;
+    : `<tr><td colspan="7">No connections yet.</td></tr>`;
   renderConnectionModels();
 }
 
@@ -1130,23 +1121,27 @@ function renderConnectionModels() {
   } else if (!state.modelMetadata) {
     message = 'Reading…';
   } else if (!state.connections.length) {
-    message = 'No connection yet. Add one above, then refresh its model list.';
+    message = 'No connections yet.';
   } else if (!listsRead) {
-    message = 'No model lists have been read yet. Use Refresh model lists to read them.';
+    message = 'No model lists read yet.';
   } else {
-    message = 'No models are listed by the connections whose lists have been read.';
+    message = 'No models listed.';
   }
   const models = (!state.modelMetadataError && state.modelMetadata) || [];
   $('connection-models-body').innerHTML = models.length
     ? models
         .map(
-          (row, index) => `<tr>
-            <td>${esc(row.model)}</td>
+          (row, index) => `<tr class="${row.disabled ? 'off' : ''}">
+            <td>${esc(row.model)}${row.private ? '<br><span class="muted">private</span>' : ''}</td>
             <td>${row.connection === null ? '<span class="muted">not listed now</span>' : esc(row.connection)}</td>
             <td>${metadataValue(row, 'context_length', nf.format)}</td>
             <td>${metadataValue(row, 'max_completion_tokens', nf.format)}</td>
             <td>${metadataValue(row, 'supported_efforts', (levels) => levels.join(', '))}</td>
-            <td class="num"><button class="link" data-metadata="${index}" aria-label="Edit details of ${esc(row.model)}">Edit</button></td>
+            <td class="num">
+              <button class="link" data-metadata="${index}" aria-label="Edit details of ${esc(row.model)}">Edit</button>
+              <button class="link" data-access="disabled" data-row="${index}" aria-label="${row.disabled ? 'Enable' : 'Disable'} ${esc(row.model)}">${row.disabled ? 'Enable' : 'Disable'}</button>
+              <button class="link" data-access="private" data-row="${index}" aria-label="Make ${esc(row.model)} ${row.private ? 'public' : 'private'}">${row.private ? 'Make public' : 'Make private'}</button>
+            </td>
           </tr>`,
         )
         .join('')
@@ -1161,6 +1156,25 @@ function metadataValue(row, field, format) {
   if (set === undefined) return detected === undefined ? '<span class="muted">unknown</span>' : esc(format(detected));
   const engine = detected === undefined ? 'set by hand' : `set by hand, engine says ${format(detected)}`;
   return `${esc(format(set))}<br><span class="muted">${esc(engine)}</span>`;
+}
+
+// Turns a model off or on, or makes it private or public, on every connection that lists it.
+async function switchAccess(row, field) {
+  await api('/api/models', {
+    method: 'PATCH',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ model: row.model, [field]: !row[field] }),
+  });
+  // The Sandbox keeps the list it read, which may still offer the model or leave it out.
+  state.models = [];
+  await loadModelMetadata();
+  focusModel(row, `[data-access="${field}"]`);
+}
+
+// A button that was pressed is drawn again with its table, so focus is given to the one in its place.
+function focusModel(row, button) {
+  const index = state.modelMetadata.findIndex((now) => now.model === row.model && now.connection === row.connection);
+  $('connection-models-body').rows[index]?.querySelector(button)?.focus();
 }
 
 function editMetadata(row) {
@@ -1195,9 +1209,7 @@ function editMetadata(row) {
     }
     $('metadata').close();
     await loadModelMetadata();
-    // The button the dialog was opened from was drawn again, so focus is given to the one in its place.
-    const index = state.modelMetadata.findIndex((now) => now.model === row.model && now.connection === row.connection);
-    document.querySelector(`[data-metadata="${index}"]`)?.focus();
+    focusModel(row, '[data-metadata]');
   };
   $('metadata').showModal();
 }
@@ -1247,7 +1259,7 @@ async function refreshModelLists() {
     note.hidden = false;
     note.textContent = lists.length
       ? lists.map(modelsRead).join(' · ')
-      : 'Nothing was read: no connection is turned on, or the read could not be made.';
+      : 'No model list could be read.';
   } catch (err) {
     report(err);
   } finally {
@@ -1256,8 +1268,8 @@ async function refreshModelLists() {
 }
 
 function modelsRead(connection) {
-  if (connection.health === 'down') return `${connection.name} is down, so no list was read from it`;
-  if (typeof connection.models_read !== 'number') return `${connection.name} answered but no list could be read from it`;
+  if (connection.health === 'down') return `${connection.name} is down`;
+  if (typeof connection.models_read !== 'number') return `${connection.name} gave no readable list`;
   return `${connection.name} lists ${connection.models_read === 1 ? '1 model' : `${nf.format(connection.models_read)} models`}`;
 }
 
@@ -1350,22 +1362,17 @@ function renderConnectSnippet() {
   const body = JSON.stringify({ model, messages: [{ role: 'user', content: 'hi' }] }).replaceAll("'", "'\\''");
 
   const notes = [];
-  if (!key) notes.push('Create a key first. The key is what the client sends.');
-  else if (state.connectModelsFor !== connectListId(key)) notes.push('Reading the models this key is served…');
+  if (!key) notes.push('Create a key first.');
+  else if (state.connectModelsFor !== connectListId(key)) notes.push('Reading…');
   else {
     if (state.connectModelNote) notes.push(state.connectModelNote);
-    if (key.model) {
-      notes.push(`This key is pinned to ${key.model}: chat and completions are sent with it whichever model a client names, and an embedding uses the model the client names.`);
-    } else if (!state.connectModelNote) {
-      // Said only of a list that was read, so a read that failed is not followed by words about what it lists.
-      notes.push(`These are the models GET ${base}/models lists for this key. A connection that has a default model sends it in place of the model a client names.`);
-    }
+    if (key.model) notes.push(`This key always sends chat to ${key.model}.`);
   }
   $('connect-model').textContent = notes.join(' ');
 
   $('connect-curl').textContent = key
     ? `curl ${base}/chat/completions \\\n  -H "authorization: Bearer ${key.key}" \\\n  -H 'content-type: application/json' \\\n  -d '${body}'`
-    : 'No key yet. Create one on the Keys page.';
+    : 'No keys yet.';
 }
 
 // Sandbox. Chat through the same gateway a client uses, so the key is sent as the Bearer
@@ -1376,7 +1383,7 @@ async function loadModels() {
   state.models = [];
   state.modelNote = '';
   if (!key) {
-    state.modelNote = 'Create a key first. The Sandbox sends it as the Bearer token.';
+    state.modelNote = 'Create a key first.';
     return;
   }
   ({ models: state.models, note: state.modelNote } = await readModels(key));
@@ -1389,7 +1396,7 @@ async function readModels(key) {
   try {
     const data = await api('/v1/models', { headers: { authorization: `Bearer ${key}` } });
     const models = (data.data ?? []).map((model) => model.id);
-    return { models, note: models.length ? '' : 'No connection listed any models. Check them on the Connections page.' };
+    return { models, note: models.length ? '' : 'No models listed.' };
   } catch (err) {
     return { models: [], note: String(err?.message || 'The model list could not be read.') };
   }
@@ -1434,7 +1441,7 @@ function renderTranscript() {
     // Each turn keeps the model that answered it, so a later change of model does not
     // relabel an earlier answer.
     ? state.chat.map(turnHtml).join('')
-    : '<li class="turn empty">Nothing said yet. Pick a key and a model, then ask something.</li>';
+    : '<li class="turn empty">No messages yet.</li>';
 }
 
 async function sendChat(text) {
@@ -1538,7 +1545,7 @@ function passwordState(user) {
   if (!user.has_password) {
     return live
       ? `<span class="muted">no password yet · setup code works until ${esc(utcTime(code))}</span>`
-      : '<span class="danger">no password and no working setup code · give it a new one</span>';
+      : '<span class="danger">no password and no working setup code</span>';
   }
   return live ? `<span class="muted">reset code works until ${esc(utcTime(code))}</span>` : '';
 }
@@ -1546,11 +1553,9 @@ function passwordState(user) {
 // A code is shown once, so the dialog says so and offers to copy it.
 function showSetupCode(issued, why) {
   $('setup-code-title').textContent = `Setup code for ${issued.username}`;
-  $('setup-code-text').textContent = `${
-    why === 'made'
-      ? 'They sign in with this code and choose their password.'
-      : 'They sign in with this code and choose a new password; until then their old one keeps working, and any code given before this one no longer does.'
-  } It works once, until ${utcTime(issued.setup_code_expires_at)}, and is not shown again.`;
+  $('setup-code-text').textContent = `Works once, until ${utcTime(issued.setup_code_expires_at)}. It is not shown again.${
+    why === 'made' ? '' : ' The old password works until the code is used.'
+  }`;
   $('setup-code-value').textContent = issued.setup_code;
   $('setup-code').showModal();
 }
@@ -1599,7 +1604,7 @@ function renderAccounts() {
           </tr>`;
         })
         .join('')
-    : '<tr><td colspan="7">No account yet. The first account to register becomes the admin.</td>';
+    : '<tr><td colspan="7">No accounts yet.</td>';
 }
 
 // The settings on this page are for an admin: whether anyone may register, whether a new account
@@ -1639,7 +1644,7 @@ async function setRegistration(open) {
     });
     state.settings.open_registration = open;
     renderAccounts();
-    notice(open ? 'Self-registration is open. Anyone can make an account.' : 'Self-registration is closed.');
+    notice(open ? 'Self-registration is open.' : 'Self-registration is closed.');
   } catch (err) {
     report(err);
   }
@@ -1654,7 +1659,7 @@ async function setApproval(needed) {
     });
     state.settings.require_approval = needed;
     renderAccounts();
-    notice(needed ? 'A new account now waits for approval before it can sign in.' : 'Approval is off, so a new account can sign in straight away.');
+    notice(needed ? 'New accounts need approval.' : 'New accounts do not need approval.');
   } catch (err) {
     report(err);
   }
@@ -1688,11 +1693,10 @@ function renderAuth() {
 }
 
 // An account made by an admin has no password until the person signs in with the setup code the admin gave
-// them, and a password an admin resets is set the same way, so the entry screen points to the code. It only
+// them, and a password an admin resets is set the same way, so the entry screen offers a field for it. It only
 // applies once accounts exist.
-function showFirstPasswordNote() {
+function showSetupCodeToggle() {
   const login = state.settings.has_accounts && mode === 'login';
-  $('first-password-note').hidden = !login;
   $('setup-code-toggle').hidden = !login;
   // Run on every switch, so the password field says what it is for in the mode it is now in.
   showSetupCodeField(login && !$('setup-code-field').hidden);
@@ -1727,7 +1731,7 @@ function setMode(next) {
   $('mode-register').setAttribute('aria-pressed', String(mode === 'register'));
   $('mode-login').setAttribute('aria-pressed', String(mode === 'login'));
   $('auth-submit').textContent = mode === 'register' ? 'Register' : 'Sign in';
-  showFirstPasswordNote();
+  showSetupCodeToggle();
 }
 
 // Registering can end without a session: an account that has to be approved is not signed in,
@@ -2052,7 +2056,7 @@ $('chat-form').addEventListener('submit', async (event) => {
 // something to lose.
 $('chat-clear').addEventListener('click', () => {
   if (!state.chat.length) return;
-  confirmAction('Clear chat', 'Clear this conversation? It is kept in this page only.', 'Clear', () => {
+  confirmAction('Clear chat', 'Clear this conversation?', 'Clear', () => {
     state.chat = [];
     renderTranscript();
   });
@@ -2138,7 +2142,7 @@ document.addEventListener('click', async (event) => {
     if (user.setup_code_expires_at && new Date(user.setup_code_expires_at) > new Date()) {
       confirmAction(
         'Replace the setup code?',
-        `The code given to "${user.username}" still works until ${utcTime(user.setup_code_expires_at)}. A new one replaces it, and the old one stops working.`,
+        `The code given to "${user.username}" still works until ${utcTime(user.setup_code_expires_at)}. A new one replaces it.`,
         'Replace',
         issue,
       );
@@ -2210,10 +2214,10 @@ document.addEventListener('click', async (event) => {
     const key = own || state.otherKeys.find((k) => k.id === id);
     const who = own ? '' : ` (${key.owner})`;
     // Another account's new key is not shown to an admin, so the confirm says where it can be read.
-    const after = own ? 'The new key is in this list.' : `${key.owner} reads the new key from their own list.`;
+    const after = own ? '' : ` Only ${key.owner} can see the new one.`;
     confirmAction(
       'Rotate key',
-      `Give "${key.name}"${who} a new key? The old key stops working at once, so every client that uses it needs the new one. The key keeps its limits, its binding and its usage. ${after}`,
+      `Give "${key.name}"${who} a new key? The old one stops working at once.${after}`,
       'Rotate',
       async () => {
         const rotated = await postJson(`/api/keys/${key.id}/rotate`, {});
@@ -2243,7 +2247,7 @@ document.addEventListener('click', async (event) => {
     try {
       const result = await api(`/api/connections/${button.dataset.check}/check`, { method: 'POST' });
       await refresh('connections');
-      if (result.health !== 'ok') notice('Health check reported down. Check the base URL and that the endpoint answers GET /v1/models.', 'error');
+      if (result.health !== 'ok') notice('GET /v1/models failed. Check the base URL and the upstream key.', 'error');
     } catch (err) {
       report(err);
     }
@@ -2251,6 +2255,14 @@ document.addEventListener('click', async (event) => {
   }
   if (button.dataset.metadata) {
     editMetadata(state.modelMetadata[Number(button.dataset.metadata)]);
+    return;
+  }
+  if (button.dataset.access) {
+    try {
+      await switchAccess(state.modelMetadata[Number(button.dataset.row)], button.dataset.access);
+    } catch (err) {
+      report(err);
+    }
     return;
   }
   if (button.hasAttribute('data-refresh-models')) {

@@ -9208,7 +9208,7 @@ async fn a_value_set_by_hand_beats_the_detected_one_until_it_is_cleared() {
         json!({ "models": [{
             "model": "org/qwen", "connection": "llama",
             "detected": { "context_length": 65536, "supported_efforts": ["low", "medium", "high"] },
-            "override": { "context_length": 1000 },
+            "override": { "context_length": 1000 }, "disabled": false, "private": false,
         }] })
     );
 
@@ -9218,6 +9218,7 @@ async fn a_value_set_by_hand_beats_the_detected_one_until_it_is_cleared() {
         get_json(&router, "/api/models", &cookie).await,
         json!({ "models": [{
             "model": "org/qwen", "connection": null, "detected": {}, "override": { "context_length": 1000 },
+            "disabled": false, "private": false,
         }] })
     );
     engine.lists(json!([llama_entry("org/qwen")]));
@@ -9530,4 +9531,493 @@ async fn a_database_written_before_model_metadata_keeps_its_lists() {
     )
     .await;
     assert_eq!(listed_for(&router, &key).await[0]["context_length"], 9);
+}
+
+async fn patch_model(router: &Router, cookie: &str, body: Value) -> StatusCode {
+    send_json(router, http::Method::PATCH, "/api/models", cookie, body)
+        .await
+        .0
+}
+
+async fn listed_ids(router: &Router, key: &str) -> Vec<String> {
+    listed_for(router, key)
+        .await
+        .iter()
+        .map(|model| model["id"].as_str().unwrap().to_string())
+        .collect()
+}
+
+async fn ask(router: &Router, key: &str, path: &str, body: Value) -> (StatusCode, Value) {
+    let response = call(
+        router,
+        Request::post(path)
+            .header("authorization", format!("Bearer {key}"))
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap(),
+    )
+    .await;
+    let status = response.status();
+    (status, json_body(response).await)
+}
+
+impl Engine {
+    // Answers whatever model it is asked for, as an engine that runs one model does.
+    fn generates(&self) {
+        for path in ["/v1/chat/completions", "/v1/completions", "/v1/embeddings"] {
+            self.answer(path, json!({ "choices": [] }));
+        }
+    }
+
+    fn generated(&self) -> usize {
+        let asked = self.asked.lock().unwrap();
+        asked.iter().filter(|path| *path != "/v1/models").count()
+    }
+}
+
+// An admin and an account that is not one, each with a key.
+async fn admin_and_member(router: &Router) -> (String, String, String, String) {
+    let admin = register(router, "ada").await;
+    open_registration(router, &admin).await;
+    no_approval(router, &admin).await;
+    let member = register(router, "bob").await;
+    let admin_key = made_key(router, &admin, json!({ "name": "a" })).await;
+    let member_key = made_key(router, &member, json!({ "name": "m" })).await;
+    (admin, member, admin_key, member_key)
+}
+
+// Turning a model off takes it out of the list for everyone, an admin included, and nothing else: a request that names
+// it is still sent. What was set by hand for it is kept, and a model turned on again with nothing set keeps no row.
+#[tokio::test]
+async fn a_disabled_model_is_left_out_of_the_list_and_still_answers() {
+    let st = test_state().await;
+    let router = build_router(st.clone());
+    let (engine, base_url) = Engine::start().await;
+    engine.lists(json!([{ "id": "q" }, { "id": "q:latest" }, { "id": "other" }]));
+    engine.generates();
+    let (admin, _, admin_key, member_key) = admin_and_member(&router).await;
+    checked_connection(
+        &router,
+        &admin,
+        json!({ "name": "c", "base_url": base_url }),
+    )
+    .await;
+
+    let off = json!({ "model": "q", "disabled": true });
+    assert_eq!(patch_model(&router, &admin, off).await, StatusCode::OK);
+    for key in [&admin_key, &member_key] {
+        assert_eq!(listed_ids(&router, key).await, ["q:latest", "other"]);
+        let (status, _) = ask(
+            &router,
+            key,
+            "/v1/chat/completions",
+            json!({ "model": "q", "messages": [] }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    // The values and the switch are set apart, so neither undoes the other.
+    let set = json!({ "model": "q", "context_length": 7 });
+    assert_eq!(put_metadata(&router, &admin, set).await.0, StatusCode::OK);
+    assert_eq!(listed_ids(&router, &admin_key).await, ["q:latest", "other"]);
+    let on = json!({ "model": "q", "disabled": false });
+    assert_eq!(patch_model(&router, &admin, on).await, StatusCode::OK);
+    assert_eq!(
+        listed_for(&router, &admin_key).await[0]["context_length"],
+        7
+    );
+    put_metadata(&router, &admin, json!({ "model": "q" })).await;
+    let left = sqlx::query("SELECT COUNT(*) AS n FROM model_overrides")
+        .fetch_one(&st.pool)
+        .await
+        .unwrap()
+        .get::<i64, _>("n");
+    assert_eq!(left, 0);
+}
+
+// A list asked of the connection itself, because none has been read, hides the same models.
+#[tokio::test]
+async fn a_list_passed_on_from_a_connection_hides_what_the_merged_one_does() {
+    let st = test_state().await;
+    let router = build_router(st.clone());
+    let (engine, base_url) = Engine::start().await;
+    engine.lists(json!([{ "id": "on", "extra": 1 }, { "id": "off" }, { "id": "secret" }]));
+    let (admin, _, admin_key, member_key) = admin_and_member(&router).await;
+    checked_connection(
+        &router,
+        &admin,
+        json!({ "name": "c", "base_url": base_url }),
+    )
+    .await;
+    patch_model(&router, &admin, json!({ "model": "off", "disabled": true })).await;
+    patch_model(
+        &router,
+        &admin,
+        json!({ "model": "secret", "private": true }),
+    )
+    .await;
+    sqlx::query("UPDATE connections SET models = NULL")
+        .execute(&st.pool)
+        .await
+        .unwrap();
+    assert_eq!(listed_ids(&router, &admin_key).await, ["on", "secret"]);
+    assert_eq!(
+        listed_for(&router, &member_key).await,
+        [json!({ "id": "on", "extra": 1 })]
+    );
+
+    // The shapes a server other than OpenAI's can give, and one that says nothing this can read.
+    for (answer, passed_on) in [
+        (
+            json!([{ "id": "on" }, { "id": "off" }, "secret"]),
+            json!([{ "id": "on" }]),
+        ),
+        (
+            json!({ "models": [{ "name": "on" }, { "name": "off" }, { "model": "secret" }] }),
+            json!({ "models": [{ "name": "on" }] }),
+        ),
+        (
+            json!({ "data": [{ "id": "secret" }, { "name": "on" }], "models": ["secret"] }),
+            json!({ "data": [{ "name": "on" }], "models": [] }),
+        ),
+        (
+            json!({ "served": ["secret"] }),
+            json!({ "object": "list", "data": [] }),
+        ),
+    ] {
+        engine.answer("/v1/models", answer);
+        let response = models_call(&router, &member_key).await;
+        assert_eq!(json_body(response).await, passed_on);
+    }
+}
+
+// A private model is used by admins alone. The name is not the only way to it, because an engine that runs one model
+// answers to any name, so the connection that lists it is only sent other names that it lists; no request that
+// is refused reaches the engine.
+#[tokio::test]
+async fn a_private_model_is_used_by_admins_alone() {
+    let st = test_state().await;
+    let router = build_router(st.clone());
+    let (engine, base_url) = Engine::start().await;
+    engine.lists(json!([{ "id": "secret:latest" }, { "id": "open" }]));
+    engine.generates();
+    let (admin, member, admin_key, member_key) = admin_and_member(&router).await;
+    let id = checked_connection(
+        &router,
+        &admin,
+        json!({ "name": "c", "base_url": base_url }),
+    )
+    .await;
+    let private = json!({ "model": "secret:latest", "private": true });
+    assert_eq!(patch_model(&router, &admin, private).await, StatusCode::OK);
+
+    assert_eq!(
+        listed_ids(&router, &admin_key).await,
+        ["secret:latest", "open"]
+    );
+    assert_eq!(listed_ids(&router, &member_key).await, ["open"]);
+    let named = |list: Value| list["connections"][0]["models"].clone();
+    assert_eq!(
+        named(get_json(&router, "/api/connections", &member).await),
+        json!(["open"])
+    );
+    assert_eq!(
+        named(get_json(&router, "/api/connections", &admin).await),
+        json!(["secret:latest", "open"])
+    );
+
+    let pinned = made_key(&router, &member, json!({ "name": "p", "model": "secret" })).await;
+    for path in ["/v1/chat/completions", "/v1/completions", "/v1/embeddings"] {
+        for (key, body) in [
+            (&member_key, json!({ "model": "secret:latest" })),
+            (&member_key, json!({ "model": "secret" })),
+            (&member_key, json!({ "model": "secret", "stream": true })),
+            (&member_key, json!({ "model": "SECRET" })),
+            (&member_key, json!({ "model": "anything" })),
+            (&member_key, json!({ "model": ["secret"] })),
+            (&member_key, json!({ "model": "open", "models": "secret" })),
+            (
+                &member_key,
+                json!({ "model": "open", "models": { "secret": {} } }),
+            ),
+            (
+                &member_key,
+                json!({ "model": "open", "context_window_fallbacks": [{ "open": ["secret"] }] }),
+            ),
+            (
+                &member_key,
+                json!({ "model": "open", "models": { "0": "secret" } }),
+            ),
+            (
+                &member_key,
+                json!({ "model": "open", "fallbacks": [{ "model": "secret" }] }),
+            ),
+            (&member_key, json!({})),
+            (
+                &member_key,
+                json!({ "model": "open", "models": ["open", "secret"] }),
+            ),
+            (&pinned, json!({})),
+        ] {
+            let (status, answer) = ask(&router, key, path, body.clone()).await;
+            assert_eq!(status, StatusCode::FORBIDDEN, "{path} {body}");
+            assert_eq!(
+                answer["error"]["type"], "model_not_allowed",
+                "{path} {body}"
+            );
+        }
+    }
+    assert_eq!(engine.generated(), 0, "nothing refused reached the engine");
+    for (key, model) in [
+        (&member_key, "open"),
+        (&admin_key, "open"),
+        (&admin_key, "secret"),
+        (&admin_key, "anything"),
+    ] {
+        let (status, _) = ask(
+            &router,
+            key,
+            "/v1/chat/completions",
+            json!({ "model": model }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{model}");
+    }
+
+    // A fallback that is a request of its own names a model in one field, and the rest of it is not read as names.
+    let (status, _) = ask(
+        &router,
+        &member_key,
+        "/v1/chat/completions",
+        json!({ "model": "open", "fallbacks": [{ "model": "open", "messages": [{ "role": "user", "content": "hi" }] }] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+
+    // The default of a connection is sent in place of what the client names, so it is what counts.
+    sqlx::query("UPDATE connections SET default_model = 'secret' WHERE id = ?")
+        .bind(id)
+        .execute(&st.pool)
+        .await
+        .unwrap();
+    let open = || json!({ "model": "open" });
+    let (status, _) = ask(&router, &member_key, "/v1/chat/completions", open()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(listed_ids(&router, &pinned).await.len(), 0);
+    assert_eq!(listed_ids(&router, &member_key).await.len(), 0);
+    let seen = get_json(&router, "/api/connections", &member).await;
+    assert_eq!(seen["connections"][0]["default_model"], Value::Null);
+    sqlx::query("UPDATE connections SET default_model = NULL")
+        .execute(&st.pool)
+        .await
+        .unwrap();
+
+    // The role is read with every request, so an account that is no longer an admin loses the model with it.
+    sqlx::query("UPDATE users SET role = 'user' WHERE username = 'ada'")
+        .execute(&st.pool)
+        .await
+        .unwrap();
+    let secret = json!({ "model": "secret" });
+    let (status, _) = ask(&router, &admin_key, "/v1/chat/completions", secret).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+// An engine that answers a check with something that is no list, or an empty one, while it loads or behind a proxy that
+// fails, still runs what it listed before, so the private model stays kept back until a list names something else.
+#[tokio::test]
+async fn a_private_model_stays_private_when_its_list_can_no_longer_be_read() {
+    let router = build_router(test_state().await);
+    let (engine, base_url) = Engine::start().await;
+    engine.lists(json!([{ "id": "secret" }]));
+    engine.generates();
+    let (admin, _, admin_key, member_key) = admin_and_member(&router).await;
+    let id = checked_connection(
+        &router,
+        &admin,
+        json!({ "name": "c", "base_url": base_url }),
+    )
+    .await;
+    patch_model(
+        &router,
+        &admin,
+        json!({ "model": "secret", "private": true }),
+    )
+    .await;
+    // Each more than once, because a later check finds no list where the first one found the last.
+    let loading = json!({ "status": "loading" });
+    let empty = json!({ "object": "list", "data": [] });
+    for answer in [&loading, &loading, &empty, &empty, &loading] {
+        engine.answer("/v1/models", answer.clone());
+        check_connection(&router, &admin, id).await;
+        for body in [json!({ "model": "anything" }), json!({})] {
+            let (status, _) = ask(&router, &member_key, "/v1/chat/completions", body).await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+        }
+    }
+    let any = || json!({ "model": "anything" });
+    let (status, _) = ask(&router, &admin_key, "/v1/chat/completions", any()).await;
+    assert_eq!(status, StatusCode::OK);
+    engine.lists(json!([{ "id": "open" }]));
+    check_connection(&router, &admin, id).await;
+    let (status, _) = ask(&router, &member_key, "/v1/chat/completions", any()).await;
+    assert_eq!(status, StatusCode::OK, "the engine runs another model now");
+}
+
+// A name and its `:latest` are one model to a request, so the page is told the same of both, and making either public
+// clears the other.
+#[tokio::test]
+async fn a_name_and_its_latest_are_private_together() {
+    let router = build_router(test_state().await);
+    let (engine, base_url) = Engine::start().await;
+    engine.lists(json!([{ "id": "q" }, { "id": "q:latest" }]));
+    let (admin, _, _, member_key) = admin_and_member(&router).await;
+    checked_connection(
+        &router,
+        &admin,
+        json!({ "name": "c", "base_url": base_url }),
+    )
+    .await;
+    for (kept, opened) in [("q", "q:latest"), ("q:latest", "q")] {
+        patch_model(&router, &admin, json!({ "model": kept, "private": true })).await;
+        let rows = get_json(&router, "/api/models", &admin).await["models"].clone();
+        assert_eq!(
+            (&rows[0]["private"], &rows[1]["private"]),
+            (&json!(true), &json!(true))
+        );
+        assert_eq!(listed_ids(&router, &member_key).await.len(), 0);
+        patch_model(
+            &router,
+            &admin,
+            json!({ "model": opened, "private": false }),
+        )
+        .await;
+        assert_eq!(listed_ids(&router, &member_key).await.len(), 2);
+    }
+}
+
+// A connection that lists a private model is passed over for a name it does not list, first in the order or not, and the
+// request goes to one that has nothing to keep back.
+#[tokio::test]
+async fn a_request_is_not_failed_over_to_a_private_model() {
+    let router = build_router(test_state().await);
+    let (kept, kept_url) = Engine::start().await;
+    kept.lists(json!([{ "id": "secret" }]));
+    kept.generates();
+    let (open, open_url) = Engine::start().await;
+    open.lists(json!([{ "id": "open" }]));
+    open.generates();
+    let (admin, _, _, member_key) = admin_and_member(&router).await;
+    for (name, url, priority) in [("kept", kept_url, 0), ("open", open_url, 1)] {
+        checked_connection(
+            &router,
+            &admin,
+            json!({ "name": name, "base_url": url, "priority": priority }),
+        )
+        .await;
+    }
+    patch_model(
+        &router,
+        &admin,
+        json!({ "model": "secret", "private": true }),
+    )
+    .await;
+    for model in ["open", "anything"] {
+        let body = json!({ "model": model });
+        let (status, _) = ask(&router, &member_key, "/v1/chat/completions", body).await;
+        assert_eq!(status, StatusCode::OK, "{model}");
+    }
+    assert_eq!((kept.generated(), open.generated()), (0, 2));
+}
+
+#[tokio::test]
+async fn only_an_admin_disables_a_model_or_makes_it_private() {
+    let router = build_router(test_state().await);
+    let (admin, member, ..) = admin_and_member(&router).await;
+    let change = json!({ "model": "m", "disabled": true, "private": true });
+    assert_eq!(
+        patch_model(&router, &member, change.clone()).await,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
+        patch_model(&router, &admin, json!({ "model": " ", "disabled": true })).await,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(patch_model(&router, &admin, change).await, StatusCode::OK);
+    // One left out stays as it is.
+    patch_model(&router, &admin, json!({ "model": "m", "disabled": false })).await;
+    assert_eq!(
+        get_json(&router, "/api/models", &admin).await,
+        json!({ "models": [{
+            "model": "m", "connection": null, "detected": {}, "override": {},
+            "disabled": false, "private": true,
+        }] })
+    );
+}
+
+// The table as it was before a model could be turned off or made private: its values are kept and its models offered.
+#[tokio::test]
+async fn overrides_written_before_model_access_keep_their_values_and_stay_public() {
+    let url = format!(
+        "sqlite:file:{}?mode=memory&cache=shared",
+        uuid::Uuid::new_v4()
+    );
+    let pool = db::connect(&url, 2).await.unwrap();
+    for statement in [
+        "DROP TABLE model_overrides",
+        "CREATE TABLE model_overrides (model TEXT PRIMARY KEY, context_length INTEGER, \
+         max_completion_tokens INTEGER, supported_efforts TEXT)",
+        "INSERT INTO model_overrides (model, context_length) VALUES ('m', 9)",
+        "INSERT INTO connections (name, base_url, models, created_at) \
+         VALUES ('old', 'http://127.0.0.1:1', '[{\"id\":\"m\"}]', '2026-01-01T00:00:00Z')",
+    ] {
+        sqlx::query(statement).execute(&pool).await.unwrap();
+    }
+    let mut st = test_state().await;
+    st.pool = db::connect(&url, 2).await.unwrap();
+    let router = build_router(st);
+    let (_, _, _, member_key) = admin_and_member(&router).await;
+    let listed = listed_for(&router, &member_key).await;
+    assert_eq!(listed[0]["id"], "m");
+    assert_eq!(listed[0]["context_length"], 9);
+}
+
+// An update changes the page and its script together, and a cache that kept one of the two breaks the page.
+#[tokio::test]
+async fn the_dashboards_files_are_asked_for_again_after_an_update() {
+    let router = build_router(test_state().await);
+    let get = async |path: &str| {
+        let request = Request::get(path).body(Body::empty()).unwrap();
+        let response = call(&router, request).await;
+        let status = response.status();
+        let headers = response.headers().clone();
+        let body = response.into_body().collect().await.unwrap().to_bytes();
+        (status, headers, String::from_utf8(body.to_vec()).unwrap())
+    };
+    let (_, _, page) = get("/").await;
+    assert_eq!(get("/index.html").await.2, page);
+    for (attribute, file) in [("href", "style.css"), ("src", "app.js")] {
+        let start = page
+            .find(&format!("{attribute}=\"{file}?v="))
+            .unwrap_or_else(|| panic!("{file} is named without its contents"));
+        let named = page[start..].split('"').nth(1).unwrap();
+        let (status, _, body) = get(&format!("/{named}")).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            body,
+            std::fs::read_to_string(format!("web/{file}")).unwrap()
+        );
+    }
+    for path in ["/", "/app.js", "/style.css", "/favicon.svg"] {
+        let (status, headers, _) = get(path).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        assert_eq!(headers["cache-control"], "no-cache", "{path}");
+    }
+    assert_eq!(get("/missing.js").await.0, StatusCode::NOT_FOUND);
+    // What a route of the API or the gateway answers keeps the headers it had.
+    let (_, headers, _) = get("/api/settings").await;
+    assert_eq!(headers.get("cache-control"), None);
+    let (status, headers, _) = get("/v1/nothing").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(headers.get("cache-control"), None);
 }
